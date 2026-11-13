@@ -35,6 +35,16 @@ local function is_team_ai_move_shoot_unit(unit)
     return alive(unit) and is_team_ai(unit)
 end
 
+local function is_current_team_ai_travel(data, my_data, logic)
+    return data
+            and data.name == "travel"
+            and my_data
+            and data.internal_data == my_data
+            and type(logic) == "table"
+            and data.logic == logic
+            and not my_data.exiting
+end
+
 local function request_team_ai_detection_update(data, t)
     local my_data = data.internal_data
     local task_key = my_data.detection_task_key
@@ -1190,24 +1200,152 @@ if RequiredScript == "lib/units/player_team/logics/teamailogictravel" then
                 return original(data, objective, ...)
             end)
 
-            install_method_patch(
+            Hooks:OverrideFunction(
                     TeamAILogicTravel,
                     "_upd_enemy_detection",
-                    function(original, data, ...)
-                local my_data = data.internal_data
-                local result = original(data, ...)
+                    function(data)
+                local my_data = data and data.internal_data
+                local logic = data and data.logic
 
-                if data.name == "travel" and data.internal_data == my_data then
-                    CombatBehavior.check_smart_reload(data)
+                if not is_current_team_ai_travel(data, my_data, logic) then
+                    return
                 end
 
-                return result
+                data.t = game_time()
+
+                local max_reaction = data.cool and AIAttentionObject.REACT_SURPRISED or nil
+                local delay = CopLogicBase._upd_attention_obj_detection(
+                        data,
+                        AIAttentionObject.REACT_CURIOUS,
+                        max_reaction
+                )
+
+                -- Detection and action callbacks can replace the logic while this task is running.
+                if not is_current_team_ai_travel(data, my_data, logic) then
+                    return
+                end
+
+                local new_attention, _, new_reaction = TeamAILogicIdle._get_priority_attention(
+                        data,
+                        data.detected_attention_objects,
+                        nil
+                )
+
+                if not is_current_team_ai_travel(data, my_data, logic) then
+                    return
+                end
+
+                TeamAILogicBase._set_attention_obj(data, new_attention, new_reaction)
+
+                if not is_current_team_ai_travel(data, my_data, logic) then
+                    return
+                end
+
+                if new_attention then
+                    local objective = data.objective
+                    local allow_trans, obj_failed
+                    local dont_exit = false
+
+                    if data.unit:movement():chk_action_forbidden("walk")
+                            and not data.unit:anim_data().act_idle
+                    then
+                        dont_exit = true
+                    else
+                        allow_trans, obj_failed = CopLogicBase.is_obstructed(
+                                data,
+                                objective,
+                                nil,
+                                new_attention
+                        )
+                    end
+
+                    if not is_current_team_ai_travel(data, my_data, logic) then
+                        return
+                    end
+
+                    if obj_failed and not dont_exit then
+                        if objective.type == "follow" then
+                            debug_pause_unit(data.unit, "failing follow", allow_trans, obj_failed, inspect(objective))
+                        end
+
+                        data.objective_failed_clbk(data.unit, data.objective)
+
+                        if is_current_team_ai_travel(data, my_data, logic) then
+                            CombatBehavior.check_smart_reload(data)
+                        end
+
+                        return
+                    end
+                end
+
+                CopLogicAttack._upd_aim(data, my_data)
+
+                if not is_current_team_ai_travel(data, my_data, logic) then
+                    return
+                end
+
+                if not my_data._intimidate_t or my_data._intimidate_t + 2 < data.t then
+                    local civ = TeamAILogicIdle.intimidate_civilians(data, data.unit, true, false)
+
+                    if not is_current_team_ai_travel(data, my_data, logic) then
+                        return
+                    end
+
+                    if civ then
+                        my_data._intimidate_t = data.t
+
+                        if not data.attention_obj then
+                            CopLogicBase._set_attention_on_unit(data, civ)
+
+                            if not is_current_team_ai_travel(data, my_data, logic) then
+                                return
+                            end
+
+                            local key = "RemoveAttentionOnUnit" .. tostring(data.key)
+
+                            CopLogicBase.queue_task(my_data, key, TeamAILogicTravel._remove_enemy_attention, {
+                                data = data,
+                                target_key = civ:key(),
+                            }, data.t + 1.5)
+
+                            if not is_current_team_ai_travel(data, my_data, logic) then
+                                return
+                            end
+                        end
+                    end
+                end
+
+                TeamAILogicAssault._chk_request_combat_chatter(data, my_data)
+
+                if not is_current_team_ai_travel(data, my_data, logic) then
+                    return
+                end
+
+                TeamAILogicIdle._upd_sneak_spotting(data, my_data)
+
+                if not is_current_team_ai_travel(data, my_data, logic) then
+                    return
+                end
+
+                CopLogicBase.queue_task(
+                        my_data,
+                        my_data.detection_task_key,
+                        TeamAILogicTravel._upd_enemy_detection,
+                        data,
+                        data.t + delay
+                )
+
+                if is_current_team_ai_travel(data, my_data, logic) then
+                    CombatBehavior.check_smart_reload(data)
+                end
             end)
     end
 end
 
 if RequiredScript == "lib/units/enemies/cop/logics/coplogicattack" then
         if Network:is_server() then
+            local missing_turn_callbacks = setmetatable({}, { __mode = "k" })
+
             install_method_patch(
                     CopLogicAttack,
                     "_chk_wants_to_take_cover",
@@ -1239,6 +1377,29 @@ if RequiredScript == "lib/units/enemies/cop/logics/coplogicattack" then
 
                 if not is_team_ai_move_shoot_unit(unit) then
                     return original(data, my_data)
+                end
+
+                if not my_data or data.internal_data ~= my_data or my_data.exiting then
+                    return
+                end
+
+                local logic = data.logic
+
+                if type(logic) ~= "table" then
+                    return
+                end
+
+                if type(logic.chk_should_turn) ~= "function" then
+                    if not missing_turn_callbacks[logic] then
+                        missing_turn_callbacks[logic] = true
+                        Utils.log(string.format(
+                                "Skipping Team AI aim in '%s': chk_should_turn is %s",
+                                tostring(data.name),
+                                type(logic.chk_should_turn)
+                        ), "WARN")
+                    end
+
+                    return
                 end
 
                 local movement = unit:movement()
