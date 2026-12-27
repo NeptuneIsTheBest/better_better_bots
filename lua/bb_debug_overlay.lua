@@ -97,6 +97,20 @@ local function format_age(timestamp, t, missing)
     return string.format("%.1fs", math.max(t - timestamp, 0))
 end
 
+local function countdown(deadline, t, name)
+    if type(deadline) == "number" and deadline > t then
+        return string.format("%s%.1fs", name and name .. "@" or "", deadline - t)
+    end
+end
+
+local function optional_field(name, value)
+    if not value or value == "-" or value == "" then
+        return ""
+    end
+
+    return " " .. name .. ":" .. value
+end
+
 local function find_name_label(unit)
     if not alive(unit) then
         return nil
@@ -310,10 +324,14 @@ local function runtime_attention_descriptor(movement, current_key)
     return "other"
 end
 
+local function range_meters(value)
+    return string.format(value % 100 == 0 and "%.0f" or "%.1f", value / 100)
+end
+
 local function weapon_range_descriptor(internal_data)
     local weapon_range = internal_data and internal_data.weapon_range
     if type(weapon_range) == "number" then
-        return string.format("%.1fm", weapon_range / 100)
+        return range_meters(weapon_range) .. "m"
     elseif type(weapon_range) ~= "table" then
         return "-"
     end
@@ -324,7 +342,7 @@ local function weapon_range_descriptor(internal_data)
         local value = weapon_range[key]
         if type(value) == "number" then
             has_range = true
-            table.insert(values, string.format("%.1f", value / 100))
+            table.insert(values, range_meters(value))
         else
             table.insert(values, "-")
         end
@@ -333,9 +351,7 @@ local function weapon_range_descriptor(internal_data)
     return has_range and table.concat(values, "/") .. "m" or "-"
 end
 
-local function weapon_ammo_descriptor(unit)
-    local inventory = unit:inventory()
-    local weapon_unit = inventory and inventory:equipped_unit()
+local function weapon_ammo_descriptor(weapon_unit)
     local base = alive(weapon_unit) and weapon_unit:base()
     if not (base and base.ammo_info) then
         return "-"
@@ -347,6 +363,29 @@ local function weapon_ammo_descriptor(unit)
     end
 
     return string.format("%.0f/%.0f", clip_ammo, clip_max)
+end
+
+local function reload_descriptor(logic_data, movement, anim_data, weapon, can_fight, t)
+    local upper = movement and movement:get_action(3)
+    if anim_data and anim_data.reload or upper and upper:type() == "reload" then
+        return "active"
+    end
+
+    -- Reading the live coop status would also update its cache and clear intents.
+    local deadline = logic_data and logic_data._bb_reload_intent_t
+    if type(deadline) ~= "number" or deadline <= t or logic_data._bb_reload_intent_seen
+            or not alive(weapon) or logic_data._bb_reload_intent_weapon ~= weapon
+            or not can_fight or not movement or not BB:get("coop", false)
+    then
+        return "idle"
+    end
+
+    local internal = logic_data.internal_data
+    local busy = internal and (internal.acting or internal.reviving or internal.exiting)
+            or anim_data and (anim_data.equip or anim_data.melee or anim_data.hurt)
+            or movement.need_revive and movement:need_revive()
+            or movement.chk_action_forbidden and movement:chk_action_forbidden("action")
+    return busy and "idle" or "reserved"
 end
 
 local function fire_state_data(bot_key, movement, logic_data, current_key, t)
@@ -402,56 +441,31 @@ local function cover_location_descriptor(internal_data)
     return "open"
 end
 
-local function cover_phase_descriptor(internal_data)
-    local state = internal_data and internal_data._bb_cover_tactics
-    if not state then
-        return "-"
-    end
-
-    return tostring(state.phase or "-")
-end
-
-local function countdown(name, deadline, t)
-    if type(deadline) == "number" and deadline > t then
-        return string.format("%s@%.1fs", name, deadline - t)
-    end
-end
-
 local function cover_timer_descriptor(state, t)
-    if not state then
-        return "-"
-    end
-
     local blocked_deadline = type(state.blocked_since_t) == "number"
             and state.blocked_since_t + CONSTANTS.COVER_TACTICS_BLOCKED_TIMEOUT
-    return countdown("path", state.path_deadline_t, t)
-            or countdown("return", state.expose_until_t, t)
-            or countdown("act", blocked_deadline, t)
-            or countdown("retry", state.next_reposition_t, t)
-            or countdown("check", state.next_lane_check_t, t)
-            or "-"
+    return countdown(state.path_deadline_t, t, "path")
+            or countdown(state.expose_until_t, t, "return")
+            or countdown(blocked_deadline, t, "act")
+            or countdown(state.next_reposition_t, t, "retry")
+            or countdown(state.next_lane_check_t, t, "check")
 end
 
-local function cover_tactics_data(logic_data, t)
-    local internal_data = logic_data and logic_data.internal_data
+local function cover_line(internal_data, t)
     local state = internal_data and internal_data._bb_cover_tactics
-    local wants = "-"
-    if state or internal_data and internal_data.want_to_take_cover ~= nil then
-        wants = format_boolean(internal_data.want_to_take_cover == true)
+    local position = " POS:" .. cover_location_descriptor(internal_data)
+    local attitude = optional_field("ATT", internal_data and internal_data.attitude)
+    if not state then
+        return "[COVER]" .. position .. attitude
     end
 
-    return {
-        attitude = internal_data and tostring(internal_data.attitude or "-") or "-",
-        blocked = state and format_age(state.blocked_since_t, t) or "-",
-        cover = cover_location_descriptor(internal_data),
-        force = state and format_boolean(
-                state.force_cover == true or state.phase == "acquiring"
-        ) or "-",
-        lane = state and tostring(state.lane or "-") or "-",
-        phase = cover_phase_descriptor(internal_data),
-        timer = cover_timer_descriptor(state, t),
-        wants = wants,
-    }
+    return "[COVER] PHASE:" .. tostring(state.phase or "-") .. position
+            .. optional_field("LANE", state.lane)
+            .. optional_field("BLOCK", format_age(state.blocked_since_t, t))
+            .. " WANT:" .. format_boolean(internal_data.want_to_take_cover == true)
+            .. " FORCE:" .. format_boolean(state.force_cover == true or state.phase == "acquiring")
+            .. attitude
+            .. optional_field("TIMER", cover_timer_descriptor(state, t))
 end
 
 local function classify_search(search_id, internal_data)
@@ -523,6 +537,99 @@ local function movement_descriptor(logic_data, objective)
     return "idle"
 end
 
+local function proactive_retry(cooldowns, t)
+    if not cooldowns then
+        return nil
+    end
+
+    -- Keep the line bounded when several targets are cooling down.
+    local next_key, next_t
+    for key, deadline in pairs(cooldowns) do
+        if type(deadline) == "number" and deadline > t
+                and (not next_t or deadline < next_t
+                or deadline == next_t and tostring(key) < next_key)
+        then
+            next_key, next_t = tostring(key), deadline
+        end
+    end
+
+    return next_key and countdown(next_t, t, "#" .. next_key)
+end
+
+local function advance_progress(movement, assignment, t)
+    local position = movement and movement:m_pos()
+    local destination = assignment.destination.nav_position
+    if not position or not destination then
+        return nil
+    end
+
+    local distance = mvector3.distance(position, destination)
+    local stall
+    -- Progress is sampled by the planner, less frequently than the HUD.
+    if distance > CONSTANTS.PROACTIVE_DESTINATION_TOLERANCE
+            and type(assignment.progress_t) == "number"
+            and t - assignment.progress_t >= CONSTANTS.PROACTIVE_UPDATE_INTERVAL
+    then
+        stall = format_age(assignment.progress_t, t)
+    end
+    return string.format("%.1fm", distance / 100), stall
+end
+
+local function proactive_fields(unit, bot_key, movement, objective, t)
+    local state = BB.proactive_attack_state
+    if not state or not BB:get("proactive", false) then
+        return ""
+    end
+
+    local assignment = state.assignments[bot_key]
+    local cooldowns = state.retry_until[bot_key]
+    if not assignment then
+        -- A failed advance releases its objective before the retry expires.
+        if not cooldowns or state.guard_key == bot_key
+                or objective and (objective.forced or objective.called or objective._bb_hold_stationary
+                or objective._bb_rescue_guard or objective._bb_proactive_recall_id
+                or objective.type ~= "free" and objective.type ~= "follow")
+        then
+            return ""
+        end
+        return optional_field("RETRY", proactive_retry(cooldowns, t))
+    end
+
+    local key = assignment.target_key
+    local target = state.observations[key]
+    if not (objective and objective._bb_proactive_attack
+            and assignment.unit == unit and assignment.id ~= nil
+            and objective._bb_proactive_assignment_id == assignment.id
+            and tostring(objective._bb_proactive_target_key) == key
+            and alive(assignment.target_unit) and tostring(assignment.target_unit:key()) == key
+            and target and target.unit == assignment.target_unit)
+    then
+        return ""
+    end
+
+    local phase, left, stall, memory
+    local destination = assignment.destination
+    if objective._bb_proactive_phase == "advance" and destination then
+        phase = destination.probe and "probe" or destination.approaching and "approach" or "lateral"
+        left, stall = advance_progress(movement, assignment, t)
+    elseif objective._bb_proactive_phase == "engage" then
+        phase = assignment.engaged and not assignment.blocked_since_t and target.verified
+                and "engage" or "wait"
+    else
+        return ""
+    end
+
+    if target.verified == false and type(target.last_seen_t) == "number" then
+        memory = countdown(target.last_seen_t + CONSTANTS.PROACTIVE_TARGET_MEMORY, t)
+    end
+
+    return " PA:" .. phase
+            .. optional_field("LEFT", left)
+            .. optional_field("STALL", stall)
+            .. optional_field("MEM", memory)
+            .. optional_field("RETRY", proactive_retry(cooldowns, t))
+end
+
 local function path_failure_descriptor(logic_data, t)
     local internal_data = logic_data and logic_data.internal_data
     local failures = {
@@ -535,7 +642,7 @@ local function path_failure_descriptor(logic_data, t)
 
     for _, failure in ipairs(failures) do
         local failure_t = failure[2]
-        if type(failure_t) == "number"
+        if type(failure_t) == "number" and failure_t <= t
                 and t - failure_t <= PATH_FAILURE_WINDOW
                 and (not latest_t or failure_t > latest_t)
         then
@@ -616,37 +723,19 @@ local function current_target_data(unit, logic_data, t)
     local lock_until = current_key and logic_data._last_target_u_key ~= nil
             and tostring(logic_data._last_target_u_key) == current_key
             and logic_data._target_lock_until
-    local lock_remaining = type(lock_until) == "number" and lock_until > t
-            and lock_until - t
-            or nil
 
     return {
         descriptor = target_descriptor(attention and attention.unit, current_key),
         distance = format_metric(attention_distance(unit, attention), "%.1f", "m"),
         key = current_key,
-        lock = format_metric(lock_remaining, "%.1f", "s"),
+        lock = countdown(lock_until, t),
         reaction = reaction_descriptor(attention and attention.reaction),
         source = source,
         visibility = visibility_descriptor(attention, t),
     }
 end
 
-local function find_observed_target_unit(logic_data, target_key)
-    local detected = logic_data and logic_data.detected_attention_objects
-    if not (detected and target_key ~= nil) then
-        return nil
-    end
-
-    local attention = detected[tonumber(target_key)] or detected[target_key]
-
-    return attention and attention.unit or nil
-end
-
 local function assignment_tag(observation)
-    if not observation then
-        return "-"
-    end
-
     local tags = {}
     local urgency = observation.urgency or 1
     if urgency >= 3 then
@@ -661,13 +750,7 @@ local function assignment_tag(observation)
     return #tags > 0 and table.concat(tags, "+") or "normal"
 end
 
-local COOP_OFF = {
-    enabled = false,
-    pressure = "-",
-    reload_wait = "-",
-    effective_load = "-",
-    self_effective = "-",
-}
+local COOP_OFF = { line = "[COOP] off" }
 
 local function assignment_data(bot_key, logic_data, current_key, t)
     if not BB:get("coop", false) then
@@ -675,79 +758,60 @@ local function assignment_data(bot_key, logic_data, current_key, t)
     end
 
     local data = CoopSystem.data
-    local assignment = data.assignment_snapshot
-    local assigned_key = assignment.by_bot[bot_key]
-    local observation = data.bot_observations[bot_key]
-    local targets = observation and observation.targets
-    local assigned_observation = targets and targets[assigned_key]
-    local load = assignment.target_load[assigned_key]
-    local focus = "-"
-    if assigned_observation and load and load > 1 then
-        focus = observation.restricted and "guard"
-                or BB.AssignmentPlanner.focus_for(
-                        assigned_observation.urgency,
-                        assigned_observation.durable,
-                        assignment.active_count or 0
-                )
-                or count_entries(targets) == 1 and "only"
-                or "shared"
-    end
-    local descriptor = "-"
-    if assigned_key and assigned_key == current_key then
-        descriptor = "same"
-    elseif assigned_key then
-        local assigned_unit = assigned_observation and assigned_observation.unit
-                or find_observed_target_unit(logic_data, assigned_key)
-        descriptor = target_descriptor(assigned_unit, assigned_key)
-    end
-
-    local observed_t = observation and observation.last_update
-    local ready = "-"
-    if logic_data and targets and observation.logic_data == logic_data
-            and observation.objective == logic_data.objective
-            and type(observed_t) == "number" and observed_t <= t
-            and t - observed_t <= CONSTANTS.COOP_OBSERVATION_TTL
-    then
-        ready = format_boolean(observation.can_fire_now)
-    end
-
-    local pressure_entry = data.team_pressure_cache[bot_key]
-    local mode = "waiting"
-    if observation then
-        if observation.restricted then
-            mode = observation.fixed_target and "fixed" or "restricted"
-        else
-            mode = "free"
-        end
-    end
-
-    local pressure_descriptor = "-"
-    if pressure_entry and type(pressure_entry.pressure) == "number" then
-        pressure_descriptor = string.format(
-                "%.2f@%s",
-                pressure_entry.pressure,
-                format_age(pressure_entry.last_update, t)
-        )
-    end
-
-    return {
-        observation_age = format_age(observed_t, t),
-        candidates = targets and tostring(count_entries(targets)) or "-",
-        descriptor = descriptor,
-        enabled = true,
-        effective_load = current_key
-                and tostring(assignment.effective_target_load[current_key] or 0) or "-",
-        self_effective = current_key
-                and format_boolean(assignment.effective_by_bot[bot_key] == current_key) or "-",
-        ready = ready,
-        reload_wait = logic_data and logic_data._bb_coop_reload_wait or "-",
-        assigned_count = format_number(load, "%d"),
-        focus = focus,
-        mode = mode,
-        pressure = pressure_descriptor,
-        score = format_number(assigned_observation and assigned_observation.score, "%.0f"),
-        tag = assignment_tag(assigned_observation),
+    local result = {
+        line = "[COOP] MODE:waiting",
+        reload_wait = logic_data and logic_data._bb_coop_reload_wait,
     }
+    local pressure = data.team_pressure_cache[bot_key]
+    if pressure and type(pressure.pressure) == "number" then
+        result.pressure = string.format("%.2f@%s", pressure.pressure, format_age(pressure.last_update, t))
+    end
+
+    local observation = data.bot_observations[bot_key]
+    if not observation then
+        return result
+    end
+
+    local targets = observation.targets
+    local observed_t = observation.last_update
+    local age = format_age(observed_t, t)
+    if not logic_data or type(targets) ~= "table" or observation.logic_data ~= logic_data
+            or observation.objective ~= logic_data.objective
+            or type(observed_t) ~= "number" or observed_t > t
+            or t - observed_t > CONSTANTS.COOP_OBSERVATION_TTL
+    then
+        result.line = "[COOP] MODE:stale" .. optional_field("OBS", age)
+        return result
+    end
+
+    local assignment = data.assignment_snapshot
+    if current_key then
+        result.effective_load = assignment.effective_target_load[current_key] or 0
+        result.self_effective = format_boolean(assignment.effective_by_bot[bot_key] == current_key)
+    end
+
+    local mode = "free"
+    if observation.restricted then
+        mode = observation.fixed_target and "fixed" or "restricted"
+    end
+    local key = assignment.by_bot[bot_key]
+    local assigned = targets[key]
+    local descriptor = "-"
+    local load, score, tag
+    if assigned and alive(assigned.unit) then
+        descriptor = key == current_key and "same" or target_descriptor(assigned.unit, key)
+        load = assignment.target_load[key]
+        score = format_number(assigned.score, "%.0f")
+        tag = assignment_tag(assigned)
+    end
+
+    result.line = "[COOP] MODE:" .. mode .. " ASG:" .. descriptor
+            .. optional_field("ASG_N", load)
+            .. optional_field("SCORE", score)
+            .. " CAND:" .. count_entries(targets)
+            .. optional_field("TAG", tag)
+            .. " OBS:" .. age .. " READY:" .. format_boolean(observation.can_fire_now)
+    return result
 end
 
 local function build_section_ranges(lines)
@@ -764,20 +828,23 @@ local function build_section_ranges(lines)
     return ranges
 end
 
-local function build_debug_text(unit, bot_key, character_name, t)
+local function build_debug_text(unit, bot_key, character_name, t, record_status)
     local brain = unit:brain()
     local logic_data = brain and brain._logic_data
     local internal_data = logic_data and logic_data.internal_data
     local objective = logic_data and logic_data.objective
     local movement = unit:movement()
     local anim_data = unit:anim_data()
+    local inventory = unit:inventory()
+    local weapon = inventory and inventory:equipped_unit()
     local combat_status = UnitOps.combat_status(unit)
+    local can_fight = record_status == nil and combat_status.can_fight
+    local reload = reload_descriptor(logic_data, movement, anim_data, weapon, can_fight, t)
     local health = math.floor(UnitOps.health_ratio(unit) * 100 + 0.5)
     local role = StatusIcons:get_display_role(character_name) or "-"
     local current = current_target_data(unit, logic_data, t)
     local assignment = assignment_data(bot_key, logic_data, current.key, t)
     local fire = fire_state_data(bot_key, movement, logic_data, current.key, t)
-    local cover = cover_tactics_data(logic_data, t)
     local common_data = movement and movement._action_common_data
     local suppressed = logic_data and logic_data.is_suppressed == true
             or common_data and common_data.is_suppressed == true
@@ -793,75 +860,44 @@ local function build_debug_text(unit, bot_key, character_name, t)
                 role
         ),
         string.format(
-                "[STATE] HP:%d%% STATUS:%s ACT:%s FLAGS:%s PRESS:%s",
+                "[STATE] HP:%d%% STATUS:%s ACT:%s",
                 health,
                 combat_state_descriptor(combat_status),
-                actions_descriptor(movement),
-                flags_descriptor(movement),
-                assignment.pressure
-        ),
+                actions_descriptor(movement)
+        ) .. optional_field("FLAGS", flags_descriptor(movement))
+                .. optional_field("PRESS", assignment.pressure),
+        "[MOVE] STATE:" .. movement_descriptor(logic_data, objective)
+                .. proactive_fields(unit, bot_key, movement, objective, t)
+                .. optional_field("SEARCH", active_searches_descriptor(logic_data))
+                .. optional_field("FAIL", path_failure_descriptor(logic_data, t)),
         string.format(
-                "[MOVE] STATE:%s SEARCH:%s FAIL:%s",
-                movement_descriptor(logic_data, objective),
-                active_searches_descriptor(logic_data),
-                path_failure_descriptor(logic_data, t)
-        ),
-        string.format(
-                "[TARGET] CUR:%s SRC:%s VIS:%s DIST:%s REACT:%s LOCK:%s",
+                "[TARGET] CUR:%s SRC:%s VIS:%s DIST:%s REACT:%s",
                 current.descriptor,
                 current.source,
                 current.visibility,
                 current.distance,
-                current.reaction,
-                current.lock
-        ),
+                current.reaction
+        ) .. optional_field("LOCK", current.lock),
         string.format(
-                "[FIRE] DEC(A/S):%s DEC_TGT:%s ATT:%s ALLOW:%s SHOT:%s CUR_EFF:%s SELF:%s",
+                "[FIRE] DEC(A/S):%s DEC_TGT:%s ATT:%s ALLOW:%s SHOT:%s",
                 fire.decision,
                 fire.decision_target,
                 fire.attention,
                 fire.allow_fire,
-                fire.shot_age,
-                assignment.effective_load,
-                assignment.self_effective
-        ),
+                fire.shot_age
+        ) .. optional_field("CUR_EFF", assignment.effective_load)
+                .. optional_field("SELF", assignment.self_effective),
         string.format(
-                "[WEAPON] AMMO:%s RANGE(C/O/F):%s RELOAD:%s WAIT:%s SUP:%s",
-                weapon_ammo_descriptor(unit),
+                "[WEAPON] AMMO:%s RANGE(C/O/F):%s RELOAD:%s",
+                weapon_ammo_descriptor(weapon),
                 weapon_range_descriptor(internal_data),
-                format_boolean(anim_data and anim_data.reload == true),
-                assignment.reload_wait,
-                format_boolean(suppressed)
-        ),
-        string.format(
-                "[COVER] PHASE:%s POS:%s LANE:%s BLOCK:%s WANT:%s FORCE:%s ATT:%s TIMER:%s",
-                cover.phase,
-                cover.cover,
-                cover.lane,
-                cover.blocked,
-                cover.wants,
-                cover.force,
-                cover.attitude,
-                cover.timer
-        ),
+                reload
+        ) .. optional_field("WAIT", reload == "idle" and assignment.reload_wait)
+                .. optional_field("RETRY", countdown(logic_data and logic_data._bb_reload_retry_t, t))
+                .. " SUP:" .. format_boolean(suppressed),
+        cover_line(internal_data, t),
+        assignment.line,
     }
-
-    if assignment.enabled then
-        table.insert(lines, string.format(
-                "[COOP] MODE:%s ASG:%s ASG_N:%s SCORE:%s CAND:%s TAG:%s FOCUS:%s OBS:%s READY:%s",
-                assignment.mode,
-                assignment.descriptor,
-                assignment.assigned_count,
-                assignment.score,
-                assignment.candidates,
-                assignment.tag,
-                assignment.focus,
-                assignment.observation_age,
-                assignment.ready
-        ))
-    else
-        table.insert(lines, "[COOP] off")
-    end
 
     return table.concat(lines, "\n"), build_section_ranges(lines)
 end
@@ -1026,7 +1062,7 @@ function DebugOverlay:_clear_rendered()
     clear_table(self._rendered)
 end
 
-function DebugOverlay:_render_unit(unit, bot_key, character_name, t)
+function DebugOverlay:_render_unit(unit, bot_key, character_name, t, record_status)
     local label = find_name_label(unit)
     local parent = label and label.panel
     local name_text = label and (label.text or alive(parent) and parent:child("text"))
@@ -1056,7 +1092,8 @@ function DebugOverlay:_render_unit(unit, bot_key, character_name, t)
             unit,
             bot_key,
             character_name,
-            t
+            t,
+            record_status
     )
     text:set_text(debug_text)
     apply_section_colors(text, section_ranges)
@@ -1089,7 +1126,7 @@ function DebugOverlay:_reconcile(t)
             local bot_key = tostring(raw_key or unit:key())
             local character_name = criminals:character_name_by_unit(unit)
             seen[bot_key] = true
-            self:_render_unit(unit, bot_key, character_name, t)
+            self:_render_unit(unit, bot_key, character_name, t, unit_data.status)
         end
     end
 
