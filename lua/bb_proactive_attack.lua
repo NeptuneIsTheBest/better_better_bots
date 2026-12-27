@@ -149,84 +149,71 @@ local function get_live_players(group_state)
     return players, distressed
 end
 
-local function target_is_valid(observer, unit)
+local function target_is_valid(observer, unit, t)
     return alive(unit)
             and not is_unit_dead(unit)
             and UnitOps.are_foes(observer, unit)
-            and not UnitOps.is_surrendering(unit)
+            and not BB.IntimidationSystem.is_attack_protected(unit, t)
 end
 
-local function make_target_observation(observer, attention_data, t)
-    if not (attention_data and attention_data.identified) then
-        return nil
+local function confirmed_attention(attention)
+    if not (attention and attention.identified and attention.verified) then
+        return false
     end
 
-    local target_unit = attention_data.unit
-    if not target_is_valid(observer, target_unit) then
-        return nil
+    local reaction = attention.reaction or attention.settings and attention.settings.reaction
+    return type(reaction) == "number" and reaction >= AIAttentionObject.REACT_COMBAT
+end
+
+local function observe_target(targets, observer, attention, t)
+    if not confirmed_attention(attention) then
+        return
     end
 
-    local reaction = attention_data.reaction
-            or attention_data.settings and attention_data.settings.reaction
-    if type(reaction) ~= "number" or reaction < AIAttentionObject.REACT_COMBAT then
-        return nil
+    local unit = attention.unit
+    local position = attention.m_head_pos or attention.verified_pos
+    if not position or not alive(unit) then
+        return
     end
 
-    local last_seen_t
-    if attention_data.verified or attention_data.nearly_visible then
-        last_seen_t = t
-    elseif type(attention_data.verified_t) == "number"
-            and t - attention_data.verified_t <= CONSTANTS.PROACTIVE_TARGET_MEMORY
+    local key = tostring(attention.u_key or unit:key())
+    local last_seen_t = type(attention.verified_t) == "number" and attention.verified_t or t
+    local current = targets[key]
+    if (current and current.last_seen_t >= last_seen_t)
+            or t - last_seen_t >= CONSTANTS.PROACTIVE_TARGET_MEMORY
+            or not target_is_valid(observer, unit, t)
     then
-        last_seen_t = attention_data.verified_t
+        return
     end
 
-    if not last_seen_t then
-        return nil
-    end
-
-    local key = tostring(attention_data.u_key or target_unit:key())
-    local previous = state.observations[key]
-    local visible = attention_data.verified or attention_data.nearly_visible
-    local target_pos = attention_data.verified
-            and (attention_data.m_head_pos or attention_data.verified_pos)
-            or attention_data.last_verified_pos or attention_data.verified_pos
-    if not target_pos then
-        return nil
-    end
-
-    local nav_position, nav_seg
-    if visible then
-        local movement = target_unit:movement()
-        local tracker = movement and movement:nav_tracker()
-        if alive(tracker) and not tracker:lost() then
-            nav_position = tracker:field_position()
-            nav_seg = tracker:nav_segment()
-        end
-    elseif previous and previous.unit == target_unit and previous.last_seen_t >= last_seen_t then
-        nav_position = previous.nav_position
-        nav_seg = previous.nav_seg
-        target_pos = previous.position
-        last_seen_t = previous.last_seen_t
-    end
-
-    return {
+    targets[key] = {
         key = key,
-        unit = target_unit,
-        position = target_pos,
-        nav_position = nav_position,
-        nav_seg = nav_seg,
-        attention_data = attention_data,
+        unit = unit,
+        position = position,
+        attention_data = attention,
         last_seen_t = last_seen_t,
-        verified = attention_data.verified == true,
+        verified = true,
     }
 end
 
-local function observation_is_fresher(observation, current)
-    return observation.last_seen_t > current.last_seen_t
-            or observation.last_seen_t == current.last_seen_t
-            and observation.verified
-            and not current.verified
+local function snapshot_position(target)
+    local previous = state.observations[target.key]
+    if previous and previous.unit == target.unit and previous.last_seen_t >= target.last_seen_t then
+        target.position = previous.position
+        target.nav_position = previous.nav_position
+        target.nav_seg = previous.nav_seg
+        target.last_seen_t = previous.last_seen_t
+        return
+    end
+
+    target.position = mvector3.copy(target.position)
+    local movement = target.unit:movement()
+    local tracker = movement and movement.nav_tracker and movement:nav_tracker()
+    local position = alive(tracker) and not tracker:lost() and tracker:field_position()
+    if position then
+        target.nav_position = mvector3.copy(position)
+        target.nav_seg = tracker:nav_segment()
+    end
 end
 
 local function collect_known_targets(group_state, players, max_distance, t)
@@ -242,21 +229,15 @@ local function collect_known_targets(group_state, players, max_distance, t)
                 and logic_data.detected_attention_objects
         then
             for _, attention_data in pairs(logic_data.detected_attention_objects) do
-                local observation = make_target_observation(observer, attention_data, t)
-                if observation then
-                    local target = targets_by_key[observation.key]
-                    if not target or observation_is_fresher(observation, target) then
-                        targets_by_key[observation.key] = observation
-                    end
-                end
+                observe_target(targets_by_key, observer, attention_data, t)
             end
         end
     end
 
     for key, previous in pairs(state.observations) do
         if not targets_by_key[key]
-                and t - previous.last_seen_t <= CONSTANTS.PROACTIVE_TARGET_MEMORY
-                and target_is_valid(players[1].unit, previous.unit)
+                and t - previous.last_seen_t < CONSTANTS.PROACTIVE_TARGET_MEMORY
+                and target_is_valid(players[1].unit, previous.unit, t)
         then
             previous.verified = false
             targets_by_key[key] = previous
@@ -267,10 +248,12 @@ local function collect_known_targets(group_state, players, max_distance, t)
     for target_key, target in pairs(targets_by_key) do
         target.player_distance = minimum_player_distance(target.position, players)
         if target.player_distance <= max_distance then
-            target.position = mvector3.copy(target.position)
-            target.nav_position = target.nav_position and mvector3.copy(target.nav_position)
+            if target.verified then
+                snapshot_position(target)
+            end
             local flags = EnemyClassifier.classify(target.unit, target.attention_data)
             target.focus = nil
+            target.max_score = nil
             if flags.tasing or flags.spooc_attack then
                 target.urgency = 3
                 target.focus = "urgent"
@@ -543,6 +526,8 @@ local function bot_is_eligible(unit, players, status)
         brain = brain,
         data = logic_data,
         position = position,
+        origin = movement:m_pos(),
+        players = players,
         player_distance = player_distance,
     }
 end
@@ -727,86 +712,6 @@ local function select_guard(eligible, eligible_by_key)
     return best_guard
 end
 
-local function build_attack_plan(attackers, targets, targets_by_key, t)
-    local edges = {}
-    local target_defs_by_key = {}
-    local previous_by_bot = {}
-
-    for _, bot in ipairs(attackers) do
-        local bot_edges = {}
-        edges[bot.key] = bot_edges
-
-        local previous = state.assignments[bot.key]
-        if previous then
-            previous_by_bot[bot.key] = previous.target_key
-        end
-
-        local locked_target = previous and t < (previous.lock_until or 0)
-                and targets_by_key[previous.target_key]
-        local locked_score
-        if locked_target and not target_retry_is_active(bot.key, locked_target.key, t) then
-            locked_score = ThreatAssessment.calculate_threat_value(
-                    bot.unit, locked_target.attention_data, bot.data,
-                    mvector3.distance(bot.position, locked_target.position), locked_target.position
-            )
-        end
-        if not locked_score or locked_score <= 0 then
-            locked_target = nil
-        end
-
-        for _, target in ipairs(targets) do
-            if (not locked_target or target == locked_target or target.urgency >= 3)
-                    and not target_retry_is_active(bot.key, target.key, t)
-            then
-                local distance = mvector3.distance(bot.position, target.position)
-                local score = target == locked_target and locked_score or ThreatAssessment.calculate_threat_value(
-                        bot.unit,
-                        target.attention_data,
-                        bot.data,
-                        distance,
-                        target.position
-                )
-
-                if score > 0 then
-                    bot_edges[target.key] = {
-                        score = score,
-                        urgency = target.urgency,
-                    }
-
-                    local target_def = target_defs_by_key[target.key]
-                    if not target_def then
-                        target_def = {
-                            key = target.key,
-                            unit = target.unit,
-                            urgency = target.urgency,
-                            max_score = score,
-                            focus = target.focus,
-                        }
-                        target_defs_by_key[target.key] = target_def
-                    else
-                        target_def.max_score = math.max(target_def.max_score, score)
-                    end
-                end
-            end
-        end
-
-    end
-
-    local target_defs = {}
-    for _, target_def in pairs(target_defs_by_key) do
-        table.insert(target_defs, target_def)
-    end
-
-    local result = AssignmentPlanner.solve({
-        bots = attackers,
-        targets = target_defs,
-        edges = edges,
-        previous_by_bot = previous_by_bot,
-    })
-
-    return result.by_bot
-end
-
 local function delay_target_retry(bot_key, target_key, t)
     state.retry_until[bot_key] = state.retry_until[bot_key] or {}
     state.retry_until[bot_key][target_key] = t + CONSTANTS.PROACTIVE_RETRY_COOLDOWN
@@ -871,40 +776,141 @@ local function get_engage_range(bot)
     return valid_range(range) and range or CONSTANTS.PROACTIVE_DEFAULT_ENGAGE_RANGE
 end
 
-local function can_engage(bot, target, range)
-    local attention_objects = bot.data.detected_attention_objects
-    local attention = attention_objects and attention_objects[target.unit:key()]
-    if not (attention and attention.identified and attention.verified)
-            or (attention.reaction or 0) < AIAttentionObject.REACT_COMBAT
-    then
-        return false
-    end
-
-    local position = attention.m_head_pos or attention.verified_pos
-    if not position or mvector3.distance_sq(bot.position, position) > range * range then
-        return false
-    end
-
-    local mask = CombatHelper.fire_lane_slotmask(bot.unit)
-    if not mask then
+local function clear_fire_lane(bot, target, from, to)
+    bot.fire_mask = bot.fire_mask or CombatHelper.fire_lane_slotmask(bot.unit)
+    if not bot.fire_mask then
         return false
     end
 
     local ray = World:raycast(
-            "ray", bot.position, position,
-            "slot_mask", mask,
+            "ray", from, to,
+            "slot_mask", bot.fire_mask,
             "ignore_unit", bot.unit
     )
     return not ray or ray.unit == target.unit
 end
 
+local function engage_range(bot, target)
+    local previous = state.assignments[bot.key]
+    if previous and previous.target_unit == target.unit and previous.engaged then
+        return bot.range * CONSTANTS.PROACTIVE_RESUME_RANGE_MUL
+    end
+    return bot.range
+end
+
+local function within_radius(distance_sq, radius)
+    return distance_sq <= (radius + 0.01) ^ 2
+end
+
+local function can_engage(bot, target, ignore_range)
+    local detected = bot.data.detected_attention_objects
+    local attention = detected and detected[target.unit:key()]
+    if not target.verified or not confirmed_attention(attention) or attention.unit ~= target.unit then
+        return false
+    end
+
+    local position = target.position
+    local range = engage_range(bot, target)
+    if not ignore_range and not within_radius(mvector3.distance_sq(bot.position, position), range) then
+        return false
+    end
+
+    if bot.checked_target ~= target then
+        bot.checked_target = target
+        bot.lane_clear = clear_fire_lane(bot, target, bot.position, position)
+    end
+    return bot.lane_clear
+end
+
+local function preferred_target(bot, targets_by_key, previous, t)
+    local attention = bot.data.attention_obj
+    local key = UnitOps.attention_key(attention)
+    local current = key and targets_by_key[tostring(key)]
+    if current and current.unit == attention.unit and confirmed_attention(attention)
+            and can_engage(bot, current)
+    then
+        return current
+    end
+
+    if previous and t < previous.lock_until then
+        local locked = targets_by_key[previous.target_key]
+        if locked and locked.unit == previous.target_unit
+                and not target_retry_is_active(bot.key, locked.key, t)
+        then
+            return locked
+        end
+    end
+end
+
+local function build_attack_plan(attackers, targets, targets_by_key, t)
+    local edges = {}
+    local target_defs = {}
+    local previous_by_bot = {}
+
+    for _, bot in ipairs(attackers) do
+        local bot_edges = {}
+        edges[bot.key] = bot_edges
+        bot.range = get_engage_range(bot)
+
+        local previous = state.assignments[bot.key]
+        local preferred = preferred_target(bot, targets_by_key, previous, t)
+        if previous and preferred and previous.target_unit == preferred.unit and t < previous.lock_until then
+            previous_by_bot[bot.key] = previous.target_key
+        end
+
+        for _, target in ipairs(targets) do
+            if (not preferred or target == preferred or target.urgency >= 3)
+                    and (not target_retry_is_active(bot.key, target.key, t) or can_engage(bot, target))
+            then
+                local score = ThreatAssessment.calculate_threat_value(
+                        bot.unit, target.attention_data, bot.data,
+                        mvector3.distance(bot.position, target.position), target.position
+                )
+                if score > 0 then
+                    if previous and previous.target_unit == target.unit and t >= previous.lock_until then
+                        score = score * CONSTANTS.TARGET_STICKINESS_MUL
+                    end
+                    bot_edges[target.key] = { score = score, urgency = target.urgency }
+                    target.max_score = math.max(target.max_score or 0, score)
+                end
+            end
+        end
+    end
+
+    for _, target in ipairs(targets) do
+        if target.max_score then
+            table.insert(target_defs, target)
+        end
+    end
+
+    local result = AssignmentPlanner.solve({
+        bots = attackers,
+        targets = target_defs,
+        edges = edges,
+        previous_by_bot = previous_by_bot,
+    })
+    return result.by_bot
+end
+
+local active_cover_phases = {
+    acquiring = true,
+    standing = true,
+    peeking = true,
+    exposed = true,
+    repositioning = true,
+    returning = true,
+}
+
 local function movement_can_change(bot)
     local my_data = bot.data.internal_data
+    local cover = my_data and my_data._bb_cover_tactics
     return not bot.unit:movement():chk_action_forbidden("walk")
+            and not (cover and (cover.force_cover or active_cover_phases[cover.phase]))
             and not (my_data and (my_data.acting
+            or my_data.exiting
             or my_data.has_old_action
             or my_data.surprised
-            or my_data.moving_to_cover
+            or (my_data.moving_to_cover and bot.data.name ~= "travel")
             or my_data.walking_to_cover_shoot_pos
             or my_data._turning_to_intimidate))
 end
@@ -935,79 +941,233 @@ local function resolve_remembered_navigation(target)
     navigation:destroy_nav_tracker(tracker)
 end
 
-local function target_is_reachable(bot, target, t)
+local function route_to(bot, destination, t)
     local navigation = managers.navigation
-    local tracker = bot.unit:movement():nav_tracker()
-    if not (alive(tracker) and not tracker:lost() and target.nav_position) then
+    local from_seg = bot.tracker:nav_segment()
+    local to_seg = destination.nav_seg
+    if not nav_segment_is_accessible(navigation, to_seg, bot.access) then
         return false
+    elseif from_seg == to_seg then
+        return true
     end
 
-    local from_seg = tracker:nav_segment()
-    local to_seg = target.nav_seg
-    local access = bot.brain:SO_access()
-    if not nav_segment_is_accessible(navigation, from_seg, access)
-            or not nav_segment_is_accessible(navigation, to_seg, access)
-    then
-        return false
-    end
-
-    local key = tostring(from_seg) .. ":" .. tostring(to_seg) .. ":" .. tostring(access)
+    local key = tostring(from_seg) .. ":" .. tostring(to_seg) .. ":" .. tostring(bot.access)
     local cached = state.nav_cache[key]
     if cached and t < cached.expires_t then
-        return cached.reachable, key
+        return cached.reachable, key, cached.waypoint
     end
 
     local path = navigation:search_coarse({
-        from_tracker = tracker,
+        from_tracker = bot.tracker,
         to_seg = to_seg,
-        to_pos = target.nav_position,
-        access_pos = access,
+        to_pos = destination.nav_position,
+        access_pos = bot.access,
         id = "BB_ProactiveAttack_" .. bot.key,
     })
     local reachable = type(path) == "table" and #path > 0
+    local waypoint = reachable and #path > 2 and path[2][2]
     state.nav_cache[key] = {
         reachable = reachable,
+        waypoint = waypoint and mvector3.copy(waypoint) or nil,
         expires_t = t + (reachable and CONSTANTS.PROACTIVE_NAV_CACHE_TTL
                 or CONSTANTS.PROACTIVE_RETRY_COOLDOWN),
     }
 
-    return reachable, key
+    return reachable, key, waypoint
 end
 
-local function make_attack_objective(bot, target, assignment_id, phase)
+local function open_position(bot, position)
+    local radius = 60
+    if not managers.navigation:is_pos_free({
+        position = position,
+        radius = radius,
+        filter = bot.data.pos_rsrv_id,
+    }) then
+        return false
+    end
+
+    for key, assignment in pairs(state.assignments) do
+        if key ~= bot.key and assignment.destination
+                and mvector3.distance_sq(position, assignment.destination.nav_position) < 4 * radius * radius
+        then
+            return false
+        end
+    end
+    return true
+end
+
+local function walkable_destination(bot, desired, probe)
+    local navigation = managers.navigation
+    local params = {
+        tracker_from = bot.tracker,
+        pos_to = desired,
+        trace = true,
+        allow_entry = false,
+    }
+    local hit = navigation:raycast(params)
+    local position = type(params.trace) == "table" and params.trace[1]
+    if not position or (hit and not probe) then
+        return nil
+    end
+
+    local distance_sq = mvector3.distance_sq(bot.origin, position)
+    local tolerance = CONSTANTS.PROACTIVE_DESTINATION_TOLERANCE
+    if distance_sq <= tolerance * tolerance
+            or (probe and not within_radius(distance_sq, CONSTANTS.PROACTIVE_PROBE_DISTANCE))
+            or (not probe and mvector3.distance_sq(desired, position)
+                    > CONSTANTS.PROACTIVE_NAV_PROJECTION_MAX_DISTANCE ^ 2)
+    then
+        return nil
+    end
+
+    local nav_seg = navigation:get_nav_seg_from_pos(position, true)
+    local head = Vector3(position.x, position.y, position.z + 150)
+    if not nav_segment_is_accessible(navigation, nav_seg, bot.access)
+            or minimum_player_distance(head, bot.players) > CONSTANTS.PROACTIVE_RECALL_DISTANCE
+            or not open_position(bot, position)
+    then
+        return nil
+    end
+
+    return {
+        nav_position = mvector3.copy(position),
+        nav_seg = nav_seg,
+        head = head,
+        distance_sq = distance_sq,
+        probe = probe,
+    }
+end
+
+local function firing_position(bot, target, range, t)
+    local origin = bot.origin
+    local dx = target.position.x - origin.x
+    local dy = target.position.y - origin.y
+    local distance = math.sqrt(dx * dx + dy * dy)
+    if distance < 1 then
+        return nil
+    end
+    dx, dy = dx / distance, dy / distance
+
+    local advance = distance > range and distance - bot.range * CONSTANTS.PROACTIVE_APPROACH_RANGE_MUL or 0
+    local offset = CONSTANTS.PROACTIVE_LATERAL_OFFSET
+    local side_advance = advance
+    if advance == 0 and distance > offset
+            and mvector3.distance_sq(bot.position, target.position) + offset * offset > range * range
+    then
+        side_advance = distance - math.sqrt(distance * distance - offset * offset)
+    end
+    local best
+    for side = 0, 2 do
+        if side > 0 or advance > 0 then
+            local forward = side == 0 and advance or side_advance
+            local lateral = side == 0 and 0 or side == 1 and offset or -offset
+            local desired = Vector3(
+                    origin.x + dx * forward - dy * lateral,
+                    origin.y + dy * forward + dx * lateral,
+                    origin.z
+            )
+            local candidate = walkable_destination(bot, desired, false)
+            if candidate and (not best or candidate.distance_sq < best.distance_sq)
+                    and within_radius(mvector3.distance_sq(candidate.head, target.position), range)
+                    and clear_fire_lane(bot, target, candidate.head, target.position)
+            then
+                local reachable, key = route_to(bot, candidate, t)
+                if reachable then
+                    candidate.nav_cache_key = key
+                    candidate.approaching = advance > 0
+                    if side == 0 then
+                        return candidate
+                    end
+                    best = candidate
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function probe_position(bot, target, t)
+    resolve_remembered_navigation(target)
+    if not target.nav_position then
+        return nil
+    end
+
+    local reachable, _, waypoint = route_to(bot, target, t)
+    if not reachable then
+        return nil
+    end
+
+    local origin = bot.origin
+    local towards = waypoint or target.nav_position
+    local distance = mvector3.distance(origin, towards)
+    if distance < 1 then
+        return nil
+    end
+
+    local step = math.min(distance, CONSTANTS.PROACTIVE_PROBE_DISTANCE,
+            mvector3.distance(origin, target.nav_position) * 0.5)
+    local desired = mvector3.copy(towards)
+    mvector3.subtract(desired, origin)
+    mvector3.multiply(desired, step / distance)
+    mvector3.add(desired, origin)
+    local candidate = walkable_destination(bot, desired, true)
+    if candidate then
+        local accessible, key = route_to(bot, candidate, t)
+        if accessible then
+            candidate.nav_cache_key = key
+            return candidate
+        end
+    end
+end
+
+local function find_destination(bot, target, range, t, allow_probe)
+    bot.tracker = bot.unit:movement():nav_tracker()
+    bot.access = bot.brain:SO_access()
+    if not (alive(bot.tracker) and not bot.tracker:lost()
+            and nav_segment_is_accessible(managers.navigation, bot.tracker:nav_segment(), bot.access))
+    then
+        return nil
+    end
+
+    local destination = firing_position(bot, target, range, t)
+    if not destination and allow_probe then
+        destination = probe_position(bot, target, t)
+    end
+    return destination
+end
+
+local function make_attack_objective(bot, target, assignment_id, destination, existing)
     local bot_key = bot.key
-    local objective = {
+    local objective = existing or {
         is_default = true,
         called = false,
         scan = true,
         type = "free",
         attitude = "engage",
         stance = "hos",
-        in_place = phase == "engage" or nil,
+        in_place = not destination or nil,
         _bb_proactive_attack = true,
-        _bb_proactive_assignment_id = assignment_id,
-        _bb_proactive_target_key = target.key,
-        _bb_proactive_phase = phase,
     }
+    objective._bb_proactive_assignment_id = assignment_id
+    objective._bb_proactive_target_key = target.key
+    objective._bb_proactive_phase = destination and "advance" or "engage"
     objective.fail_clbk = function(unit)
         ProactiveAttack:_on_objective_failed(bot_key, assignment_id, unit, objective)
     end
 
-    if phase == "advance" then
+    if destination then
         objective.haste = "run"
-        objective.nav_seg = target.nav_seg
-        objective.pos = mvector3.copy(target.nav_position)
-        objective.followup_objective = make_attack_objective(
-                bot, target, assignment_id, "engage"
-        )
+        objective.nav_seg = destination.nav_seg
+        objective.pos = mvector3.copy(destination.nav_position)
+        objective.followup_objective = make_attack_objective(bot, target, assignment_id)
         objective.complete_clbk = function(unit)
             local assignment = state.assignments[bot_key]
-            if assignment and assignment.id == assignment_id
+            if assignment and assignment.id == assignment_id and assignment.unit == unit
                     and alive(unit)
                     and unit:brain():objective() == objective.followup_objective
             then
+                assignment.destination = nil
                 assignment.next_repath_t = game_time() + CONSTANTS.PROACTIVE_REPATH_INTERVAL
-                assignment.blocked_since_t = nil
             end
         end
     end
@@ -1015,123 +1175,169 @@ local function make_attack_objective(bot, target, assignment_id, phase)
     return objective
 end
 
-function ProactiveAttack:_assign_target(bot, target, t)
-    t = t or game_time()
-    local current_assignment = state.assignments[bot.key]
-    local current_objective = bot.brain:objective()
-    local continuing = current_assignment
-            and current_assignment.target_key == target.key
-            and current_assignment.target_unit == target.unit
-            and self:is_attack_objective(current_objective)
-            and current_objective._bb_proactive_assignment_id == current_assignment.id
-
-    if not objective_allows_attack(current_objective) then
-        return false
-    end
-
-    if not bot.brain:is_available_for_assignment() then
-        return false
-    end
-
-    local range = get_engage_range(bot)
-    local engaging = continuing and current_objective._bb_proactive_phase == "engage"
-    local engage_range = engaging and range * CONSTANTS.PROACTIVE_RESUME_RANGE_MUL or range
-    local can_shoot = can_engage(bot, target, engage_range)
-    local phase = can_shoot and "engage" or "advance"
-
-    if not can_shoot then
-        resolve_remembered_navigation(target)
-    end
-
-    if not can_shoot and (not target.nav_position
-            or not nav_segment_is_accessible(managers.navigation, target.nav_seg, bot.brain:SO_access()))
-    then
-        delay_target_retry(bot.key, target.key, t)
-        self:_release_bot(bot.unit, get_group_state(), true)
-        return false
-    end
-
-    if continuing then
-        current_assignment.last_seen_t = target.last_seen_t
-        if can_shoot then
-            current_assignment.blocked_since_t = nil
-            if engaging then
-                return true
-            end
+local function set_attack_objective(bot, target, previous, t, destination, engaged)
+    local current = bot.brain:objective()
+    local reuse
+    if ProactiveAttack:is_attack_objective(current) then
+        if not destination and current._bb_proactive_phase == "engage" then
+            reuse = current
         else
-            if engaging then
-                current_assignment.blocked_since_t = current_assignment.blocked_since_t or t
-                local out_of_range = mvector3.distance_sq(bot.position, target.position)
-                        > engage_range * engage_range
-                if not out_of_range
-                        and t - current_assignment.blocked_since_t < CONSTANTS.PROACTIVE_OBSTRUCTION_DELAY
-                then
-                    return true
-                end
-                local tolerance = CONSTANTS.PROACTIVE_DESTINATION_TOLERANCE
-                if mvector3.distance_sq(bot.unit:movement():m_pos(), target.nav_position)
-                        <= tolerance * tolerance
-                then
-                    return true
-                end
-            elseif current_objective._bb_proactive_phase == "advance"
-                    and current_objective.nav_seg == target.nav_seg
-                    and target.nav_position and current_objective.pos
-                    and mvector3.distance_sq(current_objective.pos, target.nav_position)
-                    < CONSTANTS.PROACTIVE_REPATH_DISTANCE * CONSTANTS.PROACTIVE_REPATH_DISTANCE
-            then
-                return true
-            end
-
-            if t < (current_assignment.next_repath_t or 0) then
-                return true
-            end
+            current.fail_clbk = nil
+            current.complete_clbk = nil
+            current.followup_objective = nil
+            prepare_objective_for_removal(current)
         end
-    end
-
-    if not movement_can_change(bot) then
-        return false
-    end
-
-    local nav_cache_key
-    if phase == "advance" then
-        local reachable
-        reachable, nav_cache_key = target_is_reachable(bot, target, t)
-        if not reachable then
-            delay_target_retry(bot.key, target.key, t)
-            self:_release_bot(bot.unit, get_group_state(), true)
-            return false
-        end
-    end
-
-    if self:is_attack_objective(current_objective) then
-        current_objective.fail_clbk = nil
-        current_objective.complete_clbk = nil
-        current_objective.followup_objective = nil
-        prepare_objective_for_removal(current_objective)
     end
 
     state.next_assignment_id = state.next_assignment_id + 1
-    local assignment_id = state.next_assignment_id
-    local objective = make_attack_objective(bot, target, assignment_id, phase)
-    state.assignments[bot.key] = {
-        id = assignment_id,
+    local id = state.next_assignment_id
+    local objective = make_attack_objective(bot, target, id, destination, reuse)
+    local assignment = {
+        id = id,
         unit = bot.unit,
         target_key = target.key,
         target_unit = target.unit,
         last_seen_t = target.last_seen_t,
-        lock_until = continuing and current_assignment.lock_until or t + CONSTANTS.PROACTIVE_TARGET_LOCK,
-        next_repath_t = continuing and phase == "engage" and current_assignment.next_repath_t
-                or t + CONSTANTS.PROACTIVE_REPATH_INTERVAL,
-        nav_cache_key = nav_cache_key,
+        lock_until = previous and previous.lock_until or t + CONSTANTS.PROACTIVE_TARGET_LOCK,
+        engaged = engaged,
+        next_repath_t = previous and previous.next_repath_t or 0,
     }
+    if destination then
+        assignment.destination = destination
+        assignment.target_position = target.position
+        assignment.target_seg = target.nav_seg
+        assignment.probe = destination.probe
+        assignment.nav_cache_key = destination.nav_cache_key
+        assignment.next_repath_t = t + CONSTANTS.PROACTIVE_REPATH_INTERVAL
+        assignment.progress_t = previous and previous.destination and previous.progress_t or t
+        assignment.remaining = math.sqrt(destination.distance_sq)
+    elseif not engaged then
+        assignment.blocked_since_t = t
+    end
+    state.assignments[bot.key] = assignment
 
-    bot.brain:set_objective(objective)
-    if phase == "engage" and bot.brain:objective() == objective then
-        bot.brain:action_request({ type = "idle", body_part = 2 })
+    if not reuse then
+        bot.brain:set_objective(objective)
+        if not destination and bot.brain:objective() == objective then
+            bot.brain:action_request({ type = "idle", body_part = 2 })
+        end
+    end
+    return bot.brain:objective() == objective
+end
+
+local function abandon_advance(bot, target, t)
+    delay_target_retry(bot.key, target.key, t)
+    ProactiveAttack:_release_bot(bot.unit, get_group_state(), true)
+    return false
+end
+
+local function needs_new_destination(target, previous, t)
+    if previous.probe or t < previous.next_repath_t then
+        return false
     end
 
-    return bot.brain:objective() == objective
+    local threshold = target.nav_seg == previous.target_seg and CONSTANTS.PROACTIVE_REPATH_DISTANCE
+            or CONSTANTS.PROACTIVE_DESTINATION_TOLERANCE
+    return mvector3.distance_sq(previous.target_position, target.position) >= threshold * threshold
+end
+
+local function cover_is_responding(bot, target, t)
+    local internal = bot.data.internal_data
+    local cover = internal and internal._bb_cover_tactics
+    return cover and tostring(cover.target_key) == target.key
+            and (cover.lane == "blocked" or cover.lane == "lost")
+            and cover.blocked_since_t
+            and t - cover.blocked_since_t < CONSTANTS.COVER_TACTICS_BLOCKED_TIMEOUT
+                    + CONSTANTS.PROACTIVE_UPDATE_INTERVAL
+end
+
+function ProactiveAttack:_assign_target(bot, target, t)
+    t = t or game_time()
+    local objective = bot.brain:objective()
+    local previous = state.assignments[bot.key]
+    if previous and (previous.target_key ~= target.key or previous.target_unit ~= target.unit
+            or not self:is_attack_objective(objective)
+            or objective._bb_proactive_assignment_id ~= previous.id)
+    then
+        previous = nil
+    end
+
+    if not objective_allows_attack(objective)
+            or not bot.brain:is_available_for_assignment()
+            or not movement_can_change(bot)
+    then
+        if previous then
+            previous.progress_t = t
+        end
+        return false
+    end
+
+    local engaging = previous and objective._bb_proactive_phase == "engage"
+    if previous then
+        previous.last_seen_t = target.last_seen_t
+    end
+    if can_engage(bot, target) then
+        if engaging then
+            previous.engaged = true
+            previous.probe = nil
+            previous.blocked_since_t = nil
+            return true
+        end
+        return set_attack_objective(bot, target, previous, t, nil, true)
+    end
+
+    local range = engage_range(bot, target)
+    local in_range = within_radius(mvector3.distance_sq(bot.position, target.position), range)
+    local destination = previous and previous.destination
+    if destination and not (destination.approaching and in_range) then
+        if not nav_segment_is_accessible(managers.navigation, destination.nav_seg, bot.brain:SO_access())
+                or minimum_player_distance(destination.head, bot.players) > CONSTANTS.PROACTIVE_RECALL_DISTANCE
+        then
+            return abandon_advance(bot, target, t)
+        end
+        local remaining = mvector3.distance(bot.origin, destination.nav_position)
+        if remaining > CONSTANTS.PROACTIVE_DESTINATION_TOLERANCE then
+            if previous.remaining - remaining >= CONSTANTS.PROACTIVE_PROGRESS_DISTANCE then
+                previous.remaining = remaining
+                previous.progress_t = t
+            elseif t - previous.progress_t >= CONSTANTS.PROACTIVE_STUCK_TIMEOUT then
+                return abandon_advance(bot, target, t)
+            end
+            if not needs_new_destination(target, previous, t) then
+                return true
+            end
+        end
+    end
+
+    local probed = previous and previous.probe
+    if probed and not can_engage(bot, target, true) then
+        return abandon_advance(bot, target, t)
+    end
+
+    if in_range and engaging then
+        previous.blocked_since_t = previous.blocked_since_t or t
+    end
+    if cover_is_responding(bot, target, t) then
+        return previous ~= nil
+    end
+    if in_range then
+        if not engaging then
+            return set_attack_objective(bot, target, previous, t)
+        end
+        if t - previous.blocked_since_t < CONSTANTS.PROACTIVE_OBSTRUCTION_DELAY then
+            return true
+        end
+    end
+
+    if previous and t < previous.next_repath_t then
+        return true
+    end
+
+    destination = find_destination(bot, target, range, t, not probed)
+    if not destination then
+        return abandon_advance(bot, target, t)
+    end
+    return set_attack_objective(bot, target, previous, t, destination)
 end
 
 local function assignment_is_current(assignment, unit)

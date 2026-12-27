@@ -121,32 +121,107 @@ function CombatHelper.is_enemy_firing(unit, brain)
     return weapon and weapon._shooting == true or false
 end
 
+local function _is_firing_near_unit(attention, unit)
+    if not attention then
+        return false
+    end
+    if UnitOps.attention_key(attention) == unit:key() then
+        return true
+    end
+
+    local target_pos = attention.m_head_pos or UnitOps.head_pos(attention.unit)
+    return target_pos and mvector3.distance(unit:movement():m_head_pos(), target_pos) < 500
+end
+
+local function _inactive_threat(enemy, t)
+    local damage = enemy:character_damage()
+    return damage and damage.dead and damage:dead() or BB.IntimidationSystem.is_attack_protected(enemy, t)
+end
+
+function CombatHelper.scan_reload_threats(data, coordinated)
+    local unit = data.unit
+    local t = coordinated and BB.Utils.game_time()
+    local result = {
+        nearby = 0,
+        firing = 0,
+        closest_dis = math.huge,
+        closest_firing_dis = math.huge,
+        closest_targeting_dis = math.huge,
+        closest_dangerous_firing_dis = math.huge,
+        visible = coordinated and {} or nil,
+        required_cover = coordinated and {} or nil,
+    }
+
+    for raw_key, detected in pairs(data.detected_attention_objects or {}) do
+        local enemy = detected.unit
+        if detected.identified and detected.verified and alive(enemy) and UnitOps.are_foes(unit, enemy)
+                and not (coordinated and _inactive_threat(enemy, t))
+        then
+            local dis = CombatHelper.attention_distance(data, detected)
+            result.nearby = result.nearby + 1
+            result.closest_dis = math.min(result.closest_dis, dis)
+
+            local brain = enemy.brain and enemy:brain()
+            local firing = CombatHelper.is_enemy_firing(enemy, brain)
+            local flags = (coordinated or firing) and BB.classify_enemy(enemy, detected)
+            local attention = firing and CombatHelper.enemy_attention(enemy, brain, flags.turret)
+            if firing then
+                result.firing = result.firing + 1
+                result.closest_firing_dis = math.min(result.closest_firing_dis, dis)
+                if dis < result.closest_targeting_dis and _is_firing_near_unit(attention, unit) then
+                    result.closest_targeting_dis = dis
+                end
+                if flags.dozer or flags.taser or flags.cloaker then
+                    result.closest_dangerous_firing_dis = math.min(result.closest_dangerous_firing_dis, dis)
+                end
+            end
+
+            if coordinated then
+                local key = tostring(raw_key)
+                result.visible[key] = enemy
+                if flags.tasing or flags.spooc_attack then
+                    result.required_cover[key] = "urgent_uncovered"
+                elseif firing and UnitOps.attention_key(attention) == unit:key() then
+                    result.required_cover[key] = "under_fire"
+                end
+            end
+        end
+    end
+
+    return result
+end
+
 local function _running_action(action)
     return action and not action:stopping() and action:haste() == "run"
 end
 
-function CombatHelper.is_team_ai_running(unit, internal, anim)
-    local walk = unit:movement():get_action(2)
-    if walk then
-        return walk:type() == "walk" and _running_action(walk)
-    elseif internal and internal.advancing then
-        return _running_action(internal.advancing)
+function CombatHelper.is_team_ai_moving(unit, internal, anim)
+    local movement = unit:movement()
+    local lower = movement:get_action(2)
+    if lower then
+        return lower:type() == "walk"
+    elseif movement:get_action(1) then
+        return false
+    end
+
+    local advancing = internal and internal.advancing
+    if advancing and not (advancing.expired and advancing:expired()) then
+        return true
     end
 
     anim = anim or unit:anim_data()
-    return anim and anim.run or false
+    return anim and not anim.act and (anim.move or anim.walk or anim.run or anim.sprint) or false
 end
 
 local function _positive_range(value)
     return type(value) == "number" and value > 0 and value or nil
 end
 
-function CombatHelper.running_fire_range(range)
+function CombatHelper.moving_fire_range(range)
     if type(range) == "table" then
-        return _positive_range(range[BB.CONSTANTS.MOVE_SHOOT_RUNNING_RANGE])
+        return _positive_range(range.far)
                 or _positive_range(range.optimal)
                 or _positive_range(range.close)
-                or _positive_range(range.far)
                 or DEFAULT_TEAM_AI_FIRE_RANGE
     end
     return _positive_range(range) or DEFAULT_TEAM_AI_FIRE_RANGE
@@ -164,7 +239,6 @@ function CombatHelper.attention_distance(data, attention)
     return math.huge
 end
 
--- Native aim indexes these ranges and compares distances without nil checks.
 function CombatHelper.native_aim_ranges(data, attention, anim)
     local range = data.internal_data and data.internal_data.weapon_range
     local far, close
@@ -196,7 +270,6 @@ local function _can_fire_with_native_aim(data, internal, anim, attention, reacti
         return false
     end
 
-    -- The run animation and advancing action can outlast the lower-body run.
     if anim.run and attention.dis > close then
         local walk_to = data.unit:movement():get_walk_to_pos()
         if walk_to then
@@ -212,7 +285,6 @@ local function _can_fire_with_native_aim(data, internal, anim, attention, reacti
     local firing_range = running and close or far
     local engage = internal.attitude == "engage"
 
-    -- Without weapon data only the engage branch uses the default range to shoot.
     if (internal.weapon_range or engage) and attention.verified_dis < firing_range then
         return true
     end
@@ -247,13 +319,15 @@ function CombatHelper.can_fire_at(data, attention, reaction, t)
     end
 
     local anim = data.unit:anim_data() or {}
-    if data.char_tweak and data.char_tweak.no_move_and_shoot and (anim.move or anim.act) then
+    local moving = CombatHelper.is_team_ai_moving(data.unit, internal, anim)
+    if data.char_tweak and data.char_tweak.no_move_and_shoot and (moving or anim.move or anim.act) then
         return false
     end
 
-    if CombatHelper.is_team_ai_running(data.unit, internal, anim) then
-        return CombatHelper.attention_distance(data, attention)
-                <= CombatHelper.running_fire_range(internal.weapon_range)
+    if moving then
+        return not data.cool and not internal.exiting and not internal.acting and not internal.reviving
+                and CombatHelper.attention_distance(data, attention)
+                <= CombatHelper.moving_fire_range(internal.weapon_range)
     end
     return _can_fire_with_native_aim(data, internal, anim, attention, reaction, t)
 end

@@ -109,7 +109,6 @@ function CacheManager:clear(key)
     else
         self._cache = {}
         self._count = 0
-        Utils.log(string.format("[%s] Cache cleared", self._name), "DEBUG")
     end
 end
 
@@ -200,7 +199,7 @@ end
 
 local CoopCacheManager = {}
 
-local CACHE_NAMES = {"teammate_status", "threat_value", "suitability", "teammate_distance", "conc_area_cooldown"}
+local CACHE_NAMES = {"teammate_status", "threat_value", "suitability", "conc_area_cooldown"}
 
 function CoopCacheManager.init()
     CoopCacheManager.teammate_status = CacheManager.new({
@@ -222,13 +221,6 @@ function CoopCacheManager.init()
         max_size = 200,
         cleanup_interval = 3,
         name = "Suitability"
-    })
-
-    CoopCacheManager.teammate_distance = CacheManager.new({
-        ttl = 0.5,
-        max_size = 50,
-        cleanup_interval = 2,
-        name = "TeammateDistance"
     })
 
     CoopCacheManager.conc_area_cooldown = CacheManager.new({

@@ -9,6 +9,7 @@ local PRIMARY_BAND = 200000
 local PREFERRED_FOCUS_BAND = 175000
 local PREVIOUS_TARGET_BONUS = 25000
 local MAX_EDGE_SCORE = 99999
+local MAX_BASE_UTILITY = 3 * URGENCY_BAND + PRIMARY_BAND + PREVIOUS_TARGET_BONUS + MAX_EDGE_SCORE
 local FORBIDDEN_COST = 1000000000000
 
 local function _clamp(value, low, high)
@@ -53,15 +54,23 @@ local function _sorted_targets(targets)
     return sorted
 end
 
-local function _slot_factor(target, slot_index, preferred)
+function AssignmentPlanner.focus_for(urgency, durable, active_count)
+    if urgency >= 3 then
+        return "urgent"
+    elseif durable and active_count >= 3 then
+        return "durable"
+    end
+end
+
+local function _slot_factor(focus, slot_index, preferred)
     if slot_index <= 1 then
         return 1
     end
 
     if preferred and slot_index == 2 then
-        if target.focus == "urgent" then
+        if focus == "urgent" then
             return 0.85
-        elseif target.focus == "durable" then
+        elseif focus == "durable" then
             return 0.65
         end
     end
@@ -69,74 +78,48 @@ local function _slot_factor(target, slot_index, preferred)
     return 0.35 * math.pow(0.5, math.max(slot_index - 2, 0))
 end
 
-local function _append_job(jobs, target, slot_index, preferred)
-    table.insert(jobs, {
-        target_key = tostring(target.key),
-        slot = slot_index,
-        preferred = preferred == true,
-        factor = _slot_factor(target, slot_index, preferred),
-    })
-end
-
 local function _build_jobs(targets, n_workers, initial_load)
     local jobs = {}
-    local next_slot = {}
-
     for _, target in ipairs(targets) do
-        local target_key = tostring(target.key)
-        local load = initial_load[target_key] or 0
-        next_slot[target_key] = load + 1
-
+        local key = tostring(target.key)
+        local load = initial_load[key] or 0
         if load == 0 then
-            _append_job(jobs, target, 1, false)
-            next_slot[target_key] = 2
+            table.insert(jobs, { target_key = key, slot = 1 })
+        end
+        if load < 2 and target.focus then
+            table.insert(jobs, { target_key = key, slot = 2, focus = target.focus })
         end
     end
 
-    for _, target in ipairs(targets) do
-        local target_key = tostring(target.key)
-        local slot_index = next_slot[target_key]
-        if target.focus and slot_index <= 2 then
-            _append_job(jobs, target, slot_index, true)
-            next_slot[target_key] = slot_index + 1
-        end
+    local dummy = { dummy = true }
+    for _ = 1, n_workers do
+        table.insert(jobs, dummy)
     end
-
-    local cursor = 1
-    while #jobs < n_workers and #targets > 0 do
-        local target = targets[cursor]
-        local target_key = tostring(target.key)
-        local slot_index = next_slot[target_key] or 1
-        _append_job(jobs, target, slot_index, false)
-        next_slot[target_key] = slot_index + 1
-
-        cursor = cursor + 1
-        if cursor > #targets then
-            cursor = 1
-        end
-    end
-
-    return jobs, next_slot
+    return jobs
 end
 
-local function _edge_utility(edge, job, previous_target)
+local function _edge_utility(edge, target_key, slot, focus, previous_target, urgent_coverage_bonus)
     local urgency = _clamp(tonumber(edge.urgency) or 1, 1, 3)
-    local score = _clamp(tonumber(edge.score) or 0, 0, MAX_EDGE_SCORE)
-    local coverage_band = job.slot == 1 and PRIMARY_BAND
-            or job.preferred and PREFERRED_FOCUS_BAND
-            or 0
-    local previous_bonus = previous_target
-            and tostring(previous_target) == tostring(job.target_key)
-            and PREVIOUS_TARGET_BONUS
-            or 0
+    local score = _clamp(tonumber(edge.coop_score or edge.score) or 0, 0, MAX_EDGE_SCORE)
+    local preferred = slot == 2 and focus ~= nil
+    local previous_bonus = previous_target and tostring(previous_target) == target_key
+            and PREVIOUS_TARGET_BONUS or 0
 
-    return urgency * URGENCY_BAND
-            + coverage_band
-            + previous_bonus
-            + score * job.factor
+    local priority = 0
+    if slot == 1 then
+        priority = urgency * URGENCY_BAND + PRIMARY_BAND
+        if urgency == 3 then
+            priority = priority + urgent_coverage_bonus
+        end
+    elseif preferred then
+        priority = urgency * URGENCY_BAND + PREFERRED_FOCUS_BAND
+    end
+
+    return priority + previous_bonus + score * _slot_factor(focus, slot, preferred)
 end
 
 local function _solve_jobs(bots, edges, previous_by_bot, jobs)
+    local urgent_coverage_bonus = #bots * MAX_BASE_UTILITY + 1
     local max_utility = 0
     local utilities = {}
 
@@ -150,7 +133,8 @@ local function _solve_jobs(bots, edges, previous_by_bot, jobs)
             if not job.dummy then
                 local edge = bot_edges[job.target_key]
                 if edge then
-                    utility = _edge_utility(edge, job, previous_by_bot[bot_key])
+                    utility = _edge_utility(edge, job.target_key, job.slot, job.focus,
+                            previous_by_bot[bot_key], urgent_coverage_bonus)
                 else
                     utility = false
                 end
@@ -163,59 +147,35 @@ local function _solve_jobs(bots, edges, previous_by_bot, jobs)
         end
     end
 
-    local cost_matrix = {}
     for i = 1, #bots do
-        cost_matrix[i] = {}
+        local row = utilities[i]
         for j = 1, #jobs do
-            local utility = utilities[i][j]
-            cost_matrix[i][j] = utility == false and FORBIDDEN_COST or max_utility - utility
+            local utility = row[j]
+            row[j] = utility == false and FORBIDDEN_COST or max_utility - utility
         end
     end
 
-    return Hungarian.solve(cost_matrix, #bots, #jobs)
-end
-
-local function _append_sparse_jobs(jobs, next_slot, targets, bots, edges, assignment)
-    local appended = false
-
-    for bot_index, bot in ipairs(bots) do
-        local bot_key = tostring(bot.key)
-        local bot_edges = edges[bot_key] or {}
-        local job_index = assignment[bot_index]
-        local job = job_index and jobs[job_index]
-        local has_reachable_job = job
-                and not job.dummy
-                and bot_edges[job.target_key]
-
-        if not has_reachable_job then
-            for _, target in ipairs(targets) do
-                local target_key = tostring(target.key)
-                if bot_edges[target_key] then
-                    local slot_index = next_slot[target_key] or 1
-                    local preferred = target.focus ~= nil and slot_index == 2
-                    _append_job(jobs, target, slot_index, preferred)
-                    next_slot[target_key] = slot_index + 1
-                    appended = true
-                end
-            end
-        end
-    end
-
-    return appended
+    return Hungarian.solve(utilities, #bots, #jobs)
 end
 
 function AssignmentPlanner.utility_for_load(edge, target_key, current_load, focus, previous_target)
-    local slot_index = math.max((current_load or 0) + 1, 1)
-    local target = { focus = focus }
-    local preferred = slot_index == 2 and focus ~= nil
-    local job = {
-        target_key = tostring(target_key),
-        slot = slot_index,
-        preferred = preferred,
-        factor = _slot_factor(target, slot_index, preferred),
-    }
+    local slot = math.max((current_load or 0) + 1, 1)
+    return _edge_utility(edge, tostring(target_key), slot, focus, previous_target, MAX_BASE_UTILITY + 1)
+end
 
-    return _edge_utility(edge, job, previous_target)
+local function _select_extra_target(targets, edges, load, previous)
+    local best, best_utility
+    for _, target in ipairs(targets) do
+        local key = tostring(target.key)
+        local edge = edges[key]
+        if edge then
+            local utility = AssignmentPlanner.utility_for_load(edge, key, load[key], target.focus, previous)
+            if not best or utility > best_utility or utility == best_utility and key < best then
+                best, best_utility = key, utility
+            end
+        end
+    end
+    return best
 end
 
 function AssignmentPlanner.solve(params)
@@ -238,9 +198,7 @@ function AssignmentPlanner.solve(params)
         target_load[target_key] = load
     end
 
-    for bot_key, target_key in pairs(fixed_by_bot) do
-        bot_key = tostring(bot_key)
-        target_key = tostring(target_key)
+    local function assign(bot_key, target_key)
         by_bot[bot_key] = target_key
         owners_by_target[target_key] = owners_by_target[target_key] or {}
         if not owners_by_target[target_key][bot_key] then
@@ -249,34 +207,27 @@ function AssignmentPlanner.solve(params)
         end
     end
 
-    local jobs, next_slot = _build_jobs(targets, #bots, target_load)
-    for _ = 1, #bots do
-        table.insert(jobs, { dummy = true })
+    for bot_key, target_key in pairs(fixed_by_bot) do
+        assign(tostring(bot_key), tostring(target_key))
     end
 
-    if #bots == 0 then
-        return {
-            by_bot = by_bot,
-            owners_by_target = owners_by_target,
-            target_load = target_load,
-        }
-    end
-
+    local jobs = _build_jobs(targets, #bots, target_load)
     local assignment = _solve_jobs(bots, edges, previous_by_bot, jobs)
-    if _append_sparse_jobs(jobs, next_slot, targets, bots, edges, assignment) then
-        assignment = _solve_jobs(bots, edges, previous_by_bot, jobs)
-    end
-
     for bot_index, job_index in pairs(assignment) do
         local bot_key = tostring(bots[bot_index].key)
         local job = jobs[job_index]
-        local bot_edges = edges[bot_key] or {}
-        if job and not job.dummy and bot_edges[job.target_key] then
-            local target_key = job.target_key
-            by_bot[bot_key] = target_key
-            owners_by_target[target_key] = owners_by_target[target_key] or {}
-            owners_by_target[target_key][bot_key] = true
-            target_load[target_key] = (target_load[target_key] or 0) + 1
+        if job and not job.dummy and edges[bot_key] and edges[bot_key][job.target_key] then
+            assign(bot_key, job.target_key)
+        end
+    end
+
+    for _, bot in ipairs(bots) do
+        local key = tostring(bot.key)
+        if not by_bot[key] and edges[key] then
+            local target = _select_extra_target(targets, edges[key], target_load, previous_by_bot[key])
+            if target then
+                assign(key, target)
+            end
         end
     end
 

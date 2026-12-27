@@ -4,10 +4,10 @@ local CONSTANTS = BB.CONSTANTS
 local EnemyClassifier = BB.EnemyClassifier
 local Utils = BB.Utils
 local UnitOps = BB.UnitOps
-local CoopCacheManager = BB.CoopCacheManager
 local HoldPosition = BB.HoldPosition
 local MarkingSystem = BB.MarkingSystem
 local RescueCoordinator = BB.RescueCoordinator
+local DebugOverlay = BB.DebugOverlay
 
 local clamp = Utils.clamp
 local game_time = Utils.game_time
@@ -214,6 +214,7 @@ local function _filter_potential_targets(
 
     local force_unlock = false
     local potential_targets_map = {}
+    local evaluation
 
     for u_key, attention_data in pairs(attention_objects) do
         local u_key_str = tostring(u_key)
@@ -250,11 +251,8 @@ local function _filter_potential_targets(
                         or attention_data.verified_dis
                         or attention_data.dis
 
-                local coop_foe = coop_active
-                        and are_units_foes(unit, attention_data.unit)
-                        or false
-                coop_assignable = coop_foe and coop_assignable or false
-                coop_trackable = coop_foe and coop_trackable or false
+                coop_assignable = coop_active and coop_assignable
+                coop_trackable = coop_active and coop_trackable
 
                 if dist and dist > 0 then
                     local check_fire_lane = coop_assignable
@@ -276,14 +274,9 @@ local function _filter_potential_targets(
                             context
                     )
 
-                    local urgency = 1
-                    if flags.tasing then
+                    local control_attack = flags.tasing or flags.spooc_attack
+                    if control_attack then
                         force_unlock = force_unlock or coop_assignable or not coop_active
-                        urgency = 3
-                    end
-                    if flags.spooc_attack then
-                        force_unlock = force_unlock or coop_assignable or not coop_active
-                        urgency = 3
                     end
 
                     if not coop_active
@@ -309,15 +302,19 @@ local function _filter_potential_targets(
                     local state = "normal"
                     local suitability = 0
                     local coop_score = 0
+                    local base_urgency = 1
+                    local protecting
 
                     if coop_assignable then
-                        dynamic_priority, state = BB.CoopSystem.compute_dynamic_priority(
+                        evaluation = evaluation or BB.CoopSystem.begin_evaluation(unit, attention_objects)
+                        dynamic_priority, state, protecting = BB.CoopSystem.compute_dynamic_priority(
                                 unit,
                                 attention_data,
                                 data,
                                 target_pos,
                                 dist,
-                                context
+                                context,
+                                evaluation
                         )
                         suitability = ThreatAssessment.calculate_suitability(
                                 unit,
@@ -327,11 +324,10 @@ local function _filter_potential_targets(
                                 context
                         )
 
-                        if urgency < 3
-                                and (state == "dozer_facing"
-                                or attention_data.is_very_dangerous and dist < 1600)
+                        if protecting or state == "dozer_facing"
+                                or attention_data.is_very_dangerous and dist < 1600
                         then
-                            urgency = 2
+                            base_urgency = 2
                         end
 
                         local native_score = math.max(8 - priority_slot, 0) * 8000
@@ -346,15 +342,11 @@ local function _filter_potential_targets(
                                 * _weapon_range_factor(data, unit, dist)
                     end
 
-                    local durable = ThreatAssessment.is_durable_target(
+                    local durable = coop_assignable and ThreatAssessment.is_durable_target(
                             attention_data.unit,
                             attention_data,
                             flags
                     )
-                    local focus = urgency >= 3 and "urgent"
-                            or durable and "durable"
-                            or nil
-
                     potential_targets_map[u_key_str] = {
                         data = attention_data,
                         score = threat,
@@ -363,8 +355,10 @@ local function _filter_potential_targets(
                         coop_trackable = coop_trackable,
                         priority_slot = priority_slot,
                         reaction = reaction,
-                        urgency = urgency,
-                        focus = focus,
+                        urgency = control_attack and 3 or base_urgency,
+                        base_urgency = base_urgency,
+                        check_control = flags.taser or flags.cloaker or not not control_attack,
+                        protecting = protecting,
                         durable = durable,
                         valid_until = valid_until,
                     }
@@ -403,10 +397,10 @@ local function _select_solo_target(data, potential_targets_map, old_target_u_key
 
     if best_target then
         _update_target_lock(data, best_target.data.u_key, old_target_u_key, t)
-        return best_target.data, best_target.priority_slot, best_target.reaction
+        return best_target.data, best_target.priority_slot, best_target.reaction, "solo"
     end
 
-    return nil, nil, nil
+    return nil, nil, nil, "none"
 end
 
 local function _select_coop_target(data, potential_targets_map, old_target_u_key, my_key_str, t)
@@ -420,18 +414,22 @@ local function _select_coop_target(data, potential_targets_map, old_target_u_key
         _update_target_lock(data, assigned_local_target.data.u_key, old_target_u_key, t)
         return assigned_local_target.data,
                 assigned_local_target.priority_slot,
-                assigned_local_target.reaction
+                assigned_local_target.reaction,
+                "asg"
     end
 
     local best_target
     local best_utility = -math.huge
     local best_key
+    local coverage
     for target_key, candidate in pairs(potential_targets_map) do
         if candidate.coop_assignable and alive(candidate.data.unit) then
+            coverage = coverage or BB.CoopSystem.get_local_coverage(my_key_str, t)
             local utility = BB.CoopSystem.get_local_target_utility(
                     my_key_str,
                     target_key,
-                    candidate
+                    candidate,
+                    coverage
             )
             if utility > best_utility
                     or utility == best_utility
@@ -446,7 +444,7 @@ local function _select_coop_target(data, potential_targets_map, old_target_u_key
 
     if best_target then
         _update_target_lock(data, best_target.data.u_key, old_target_u_key, t)
-        return best_target.data, best_target.priority_slot, best_target.reaction
+        return best_target.data, best_target.priority_slot, best_target.reaction, "local"
     end
 
     local tracking_target = old_target_u_key and potential_targets_map[old_target_u_key]
@@ -457,7 +455,8 @@ local function _select_coop_target(data, potential_targets_map, old_target_u_key
         _update_target_lock(data, tracking_target.data.u_key, old_target_u_key, t)
         return tracking_target.data,
                 tracking_target.priority_slot,
-                tracking_target.reaction
+                tracking_target.reaction,
+                "track"
     end
 
     best_target, best_key = nil, nil
@@ -471,10 +470,23 @@ local function _select_coop_target(data, potential_targets_map, old_target_u_key
     end
     if best_target then
         _update_target_lock(data, best_key, old_target_u_key, t)
-        return best_target.data, best_target.priority_slot, best_target.reaction
+        return best_target.data, best_target.priority_slot, best_target.reaction, "track"
     end
 
-    return nil, nil, nil
+    return nil, nil, nil, "none"
+end
+
+local function _selection_result(debug_data, attention, priority_slot, reaction, source)
+    local internal = debug_data and debug_data.internal_data
+    if internal then
+        local selection = internal._bb_debug_target_selection or {}
+        internal._bb_debug_target_selection = selection
+        selection.source = source
+        selection.attention = attention
+        selection.objective = debug_data.objective
+    end
+
+    return attention, priority_slot, reaction
 end
 
 function CombatBehavior.find_priority_attention(
@@ -496,6 +508,11 @@ function CombatBehavior.find_priority_attention(
         local reaction
         if not BB.IntimidationSystem.is_attack_protected(attention_data.unit, t) then
             reaction = reaction_func(reaction_data, attention_data, stationary)
+            if reaction and reaction >= AIAttentionObject.REACT_SHOOT
+                    and not are_units_foes(unit, attention_data.unit)
+            then
+                reaction = nil
+            end
         end
         if resolved_reactions then
             resolved_reactions[attention_data] = reaction == nil and NIL_REACTION or reaction
@@ -525,7 +542,7 @@ function CombatBehavior.find_priority_attention(
             or false
 
     local old_target_u_key = data._last_target_u_key and tostring(data._last_target_u_key)
-    local my_key_str = tostring(data.key)
+    local my_key_str = tostring(data.key or data.unit:key())
 
     local potential_targets_map, force_unlock = _filter_potential_targets(
             unit,
@@ -572,18 +589,29 @@ function CombatBehavior.find_priority_attention(
         })
     end
 
+    local debug_data = is_team_ai_unit and DebugOverlay:is_enabled() and data
     if native_low_reaction then
-        return native_attention, native_prio_slot, native_reaction
+        return _selection_result(
+                debug_data,
+                native_attention,
+                native_prio_slot,
+                native_reaction,
+                "native"
+        )
     end
 
     local selected_role_target = role_target or role_tracking_target
     if selected_role_target then
         _update_target_lock(data, selected_role_target.data.u_key, old_target_u_key, t)
-        return selected_role_target.data,
+        return _selection_result(
+                debug_data,
+                selected_role_target.data,
                 selected_role_target.priority_slot,
-                selected_role_target.reaction
+                selected_role_target.reaction,
+                role_target and "role" or "role_track"
+        )
     elseif restrict_to_role then
-        return nil, nil, nil
+        return _selection_result(debug_data, nil, nil, nil, "role_wait")
     end
 
     local lock_active = data._target_lock_until and (t < data._target_lock_until)
@@ -620,98 +648,53 @@ function CombatBehavior.find_priority_attention(
         local locked = locked_target
         data._last_target_u_key = tostring(locked.data.u_key)
         data._last_target_t = t
-        return locked.data,
+        return _selection_result(
+                debug_data,
+                locked.data,
                 locked.priority_slot,
-                locked.reaction
+                locked.reaction,
+                "lock"
+        )
     end
 
     if not coop_active then
-        return _select_solo_target(data, potential_targets_map, old_target_u_key, t)
+        return _selection_result(
+                debug_data,
+                _select_solo_target(data, potential_targets_map, old_target_u_key, t)
+        )
     end
 
-    return _select_coop_target(data, potential_targets_map, old_target_u_key, my_key_str, t)
-end
-
-local function _is_firing_near_unit(attention, unit)
-    if not attention then
-        return false
-    end
-    if UnitOps.attention_key(attention) == unit:key() then
-        return true
-    end
-
-    local target_pos = attention.m_head_pos or UnitOps.head_pos(attention.unit)
-    return target_pos and mvector3.distance(unit:movement():m_head_pos(), target_pos) < 500
-end
-
-local function _scan_nearby_threats(data, unit)
-    local result = {
-        nearby = 0,
-        firing = 0,
-        closest_dis = math.huge,
-        closest_firing_dis = math.huge,
-        closest_targeting_dis = math.huge,
-        closest_dangerous_firing_dis = math.huge,
-    }
-
-    for _, u_char in pairs(data.detected_attention_objects) do
-        if u_char.identified and u_char.verified and alive(u_char.unit) and are_units_foes(unit, u_char.unit) then
-            result.nearby = result.nearby + 1
-            local dis = u_char.verified_dis
-            if dis < result.closest_dis then
-                result.closest_dis = dis
-            end
-
-            local enemy = u_char.unit
-            local brain = enemy.brain and enemy:brain()
-            if CombatHelper.is_enemy_firing(enemy, brain) then
-                result.firing = result.firing + 1
-                if dis < result.closest_firing_dis then
-                    result.closest_firing_dis = dis
-                end
-                local flags = EnemyClassifier.classify(enemy, u_char)
-                local attention = CombatHelper.enemy_attention(enemy, brain, flags.turret)
-                if dis < result.closest_targeting_dis and _is_firing_near_unit(attention, unit) then
-                    result.closest_targeting_dis = dis
-                end
-                if (flags.dozer or flags.taser or flags.cloaker)
-                        and dis < result.closest_dangerous_firing_dis
-                then
-                    result.closest_dangerous_firing_dis = dis
-                end
-            end
-        end
-    end
-
-    return result
+    return _selection_result(
+            debug_data,
+            _select_coop_target(data, potential_targets_map, old_target_u_key, my_key_str, t)
+    )
 end
 
 local function _is_in_cover(data)
     return data.internal_data.in_cover ~= nil
 end
 
-local function _should_suppress_reload(is_empty, threats, pressure, in_cover)
-    if is_empty then
-        return false
-    end
-
+local function _reload_blocker(threats, pressure, in_cover, profile)
     if threats.closest_targeting_dis < CONSTANTS.RELOAD_FIRING_AT_ME_DIST then
-        return true
+        return "under_fire"
     end
     if threats.closest_dis < CONSTANTS.RELOAD_THREAT_CLOSE_DIST then
-        return true
+        return "too_close"
     end
     if threats.closest_dangerous_firing_dis < CONSTANTS.RELOAD_DANGEROUS_SPECIAL_DIST then
-        return true
+        return "special_close"
     end
-    if not in_cover
-            and (threats.closest_firing_dis < CONSTANTS.RELOAD_NOT_IN_COVER_DIST
-            or pressure > CONSTANTS.RELOAD_HIGH_PRESSURE)
+    if not in_cover and threats.closest_firing_dis < CONSTANTS.RELOAD_NOT_IN_COVER_DIST then
+        return "exposed"
+    end
+    if not in_cover and pressure > CONSTANTS.RELOAD_HIGH_PRESSURE then
+        return "pressure"
+    end
+    if profile.is_looped and (threats.firing > 0
+            or not in_cover and threats.closest_dis < CONSTANTS.RELOAD_LOOPED_SAFE_DIST)
     then
-        return true
+        return "looped_unsafe"
     end
-
-    return false
 end
 
 local function _calculate_reload_threshold(threats, unit, data, weapon_profile)
@@ -858,36 +841,28 @@ function CombatBehavior.check_smart_reload(data)
         return false
     end
 
-    local pressure = BB:get("coop", false) and BB.CoopSystem.calculate_team_pressure(unit, data) or 0
-    local threats = _scan_nearby_threats(data, unit)
-    local in_cover = _is_in_cover(data)
-
-    if _should_suppress_reload(is_empty, threats, pressure, in_cover) then
-        return false
-    end
-
-    if not is_empty
-            and profile.is_looped
-            and (threats.firing > 0
-            or not in_cover and threats.closest_dis < CONSTANTS.RELOAD_LOOPED_SAFE_DIST)
-    then
-        return false
-    end
-
-    local reload_threshold = _calculate_reload_threshold(threats, unit, data, profile)
-    local threshold_val = math.floor(profile.clip_max * reload_threshold)
-    local want_tactical_reload = profile.clip_ammo <= threshold_val
-
-    if not is_empty and not want_tactical_reload then
-        return false
-    end
-
     local reserved_intent = false
-    if not is_empty and threats.nearby > 0 and BB:get("coop", false) then
-        if not BB.CoopSystem.reserve_reload(data) then
+    if not is_empty then
+        local coordinated = BB:get("coop", false)
+        local pressure = coordinated and BB.CoopSystem.calculate_team_pressure(unit, data) or 0
+        local threats = CombatHelper.scan_reload_threats(data, coordinated)
+        local blocker = _reload_blocker(threats, pressure, _is_in_cover(data), profile)
+        if blocker then
+            data._bb_coop_reload_wait = coordinated and blocker or nil
             return false
         end
-        reserved_intent = true
+
+        local threshold = _calculate_reload_threshold(threats, unit, data, profile)
+        if profile.clip_ammo > math.floor(profile.clip_max * threshold) then
+            return false
+        end
+
+        if coordinated and threats.nearby > 0 then
+            if not BB.CoopSystem.reserve_reload(data, threats) then
+                return false
+            end
+            reserved_intent = true
+        end
     end
 
     local result = _start_reload(data, upper_action, upper_action_type, is_empty)

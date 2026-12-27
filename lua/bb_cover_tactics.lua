@@ -198,6 +198,27 @@ local function _fire_lane_is_clear(data, state, attention, from_pos, target_pos)
     return alive(hit_unit) and UnitOps.are_foes(data.unit, hit_unit) or false
 end
 
+local function _refresh_moving_lane(data, state, movement, t)
+    if t < state.next_lane_check_t then
+        return
+    end
+    local attention = data.attention_obj
+    if not attention or not attention.verified or UnitOps.attention_key(attention) ~= state.target_key then
+        return
+    end
+
+    state.next_lane_check_t = t + CONSTANTS.COVER_TACTICS_LANE_CHECK_INTERVAL
+    local target_pos = _get_target_position(attention, t, tmp_target_pos)
+    if target_pos then
+        local clear = _fire_lane_is_clear(data, state, attention, movement:m_head_pos(), target_pos)
+        local lane = clear and "clear" or "blocked"
+        if state.lane ~= lane then
+            state.lane = lane
+            BB.CoopSystem.request_detection_refresh(data.unit)
+        end
+    end
+end
+
 local function _movement_is_hard_blocked(data, my_data, movement)
     return _objective_blocks_movement(data.objective)
             or movement:should_stay()
@@ -913,6 +934,9 @@ function CoverTactics:update(data)
     end
 
     if state.phase == "repositioning" or state.phase == "returning" then
+        if my_data.moving_to_cover then
+            _refresh_moving_lane(data, state, movement, t)
+        end
         return _update_transfer(data, state, t)
     end
 
@@ -942,6 +966,7 @@ function CoverTactics:update(data)
 
     if state.phase == "peeking" then
         if my_data.walking_to_cover_shoot_pos then
+            _refresh_moving_lane(data, state, movement, t)
             return true
         end
 

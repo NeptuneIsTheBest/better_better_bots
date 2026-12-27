@@ -133,7 +133,7 @@ local function request_team_ai_detection_update(data, t)
     )
 end
 
-local function can_team_ai_watch_position_while_running(data, movement, watch_pos)
+local function can_team_ai_watch_position_while_moving(data, movement, watch_pos)
     local walk_to_pos = movement and movement:get_walk_to_pos()
 
     if not (data and data.m_pos and walk_to_pos and watch_pos) then
@@ -163,12 +163,12 @@ local function can_team_ai_watch_position_while_running(data, movement, watch_po
     return watch_pos_dis < 500 or (watch_pos_dis < 1000 and watch_walk_dot > 0.85)
 end
 
-local function set_team_ai_attention_on_unit(data, my_data, focus_enemy)
+local function set_team_ai_attention_on_unit(data, my_data, focus_enemy, current)
     local attention_key = UnitOps.attention_key(focus_enemy)
 
-    if my_data._bb_aim_attention_kind ~= "unit"
-            or my_data._bb_aim_attention_key ~= attention_key
-            or my_data.attention_unit ~= attention_key
+    if not current or current.unit ~= focus_enemy.unit
+            or current.handler ~= focus_enemy.handler
+            or current.handler and (current.reaction or 0) < AIAttentionObject.REACT_AIM
     then
         CopLogicBase._set_attention(data, focus_enemy)
     end
@@ -252,6 +252,7 @@ local function reconcile_team_ai_combat_runtime(movement, my_data)
     end
 
     my_data.firing = movement._allow_fire or nil
+    return runtime_attention, upper_action_type
 end
 
 local function apply_team_ai_weapon_responsiveness(char_tweak)
@@ -1230,6 +1231,20 @@ end
 
 installers["lib/units/player_team/logics/teamailogictravel"] = function()
         if Network:is_server() then
+            Hooks:PostHook(
+                    TeamAILogicTravel,
+                    "enter",
+                    "BB_TeamAILogicTravel_enter_RefreshFire",
+                    function(data)
+                local my_data = data.internal_data
+                if is_current_team_ai_travel(data, my_data, TeamAILogicTravel)
+                        and my_data.detection_task_key and my_data.firing and not data.cool
+                then
+                    my_data._bb_travel_fire_pending = true
+                    request_team_ai_detection_update(data, data.t)
+                end
+            end)
+
             install_method_patch(
                     TeamAILogicTravel,
                     "_determine_destination_occupation",
@@ -1256,6 +1271,7 @@ installers["lib/units/player_team/logics/teamailogictravel"] = function()
                     return
                 end
 
+                my_data._bb_travel_fire_pending = nil
                 data.t = game_time()
 
                 local max_reaction = data.cool and AIAttentionObject.REACT_SURPRISED or nil
@@ -1287,7 +1303,7 @@ installers["lib/units/player_team/logics/teamailogictravel"] = function()
 
                 if new_attention then
                     local objective = data.objective
-                    local allow_trans, obj_failed
+                    local _, obj_failed
                     local dont_exit = false
 
                     if data.unit:movement():chk_action_forbidden("walk")
@@ -1295,7 +1311,7 @@ installers["lib/units/player_team/logics/teamailogictravel"] = function()
                     then
                         dont_exit = true
                     else
-                        allow_trans, obj_failed = CopLogicBase.is_obstructed(
+                        _, obj_failed = CopLogicBase.is_obstructed(
                                 data,
                                 objective,
                                 nil,
@@ -1308,10 +1324,6 @@ installers["lib/units/player_team/logics/teamailogictravel"] = function()
                     end
 
                     if obj_failed and not dont_exit then
-                        if objective.type == "follow" then
-                            debug_pause_unit(data.unit, "failing follow", allow_trans, obj_failed, inspect(objective))
-                        end
-
                         data.objective_failed_clbk(data.unit, data.objective)
 
                         if is_current_team_ai_travel(data, my_data, logic) then
@@ -1458,11 +1470,11 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
 
                 local movement = unit:movement()
 
-                reconcile_team_ai_combat_runtime(movement, my_data)
+                local current, upper_type = reconcile_team_ai_combat_runtime(movement, my_data)
 
                 local focus_enemy = data.attention_obj
                 local anim_data = unit:anim_data()
-                if not CombatHelper.is_team_ai_running(unit, my_data, anim_data) then
+                if not CombatHelper.is_team_ai_moving(unit, my_data, anim_data) then
                     UnitOps.clear_aim_cache(my_data)
 
                     if focus_enemy and (focus_enemy.verified or focus_enemy.nearly_visible)
@@ -1471,7 +1483,6 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
                         return CopLogicAttack.aim_allow_fire(false, false, data, my_data)
                     end
 
-                    -- TeamAILogicTravel can supply a scalar, but native aim indexes the range.
                     local range = my_data.weapon_range
                     if type(range) == "number" and range > 0 then
                         my_data.weapon_range = { close = range, optimal = range, far = range }
@@ -1489,19 +1500,15 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
                 local attention_pos
 
                 if focus_alive and type(reaction) == "number" then
-                    local running_range = CombatHelper.running_fire_range(my_data.weapon_range)
-                    local target_dis = CombatHelper.attention_distance(data, focus_enemy)
                     local verified = focus_enemy.verified == true
                     local look_pos = focus_enemy.last_verified_pos or focus_enemy.verified_pos
 
                     if reaction >= AIAttentionObject.REACT_AIM then
                         if verified then
                             aim = true
-
-                            if reaction >= AIAttentionObject.REACT_SHOOT then
-                                shoot = target_dis <= running_range
-                            end
+                            shoot = CombatHelper.can_fire_at(data, focus_enemy, reaction)
                         else
+                            local target_dis = CombatHelper.attention_distance(data, focus_enemy)
                             local t = data.t or game_time()
                             local time_since_verification = focus_enemy.verified_t
                                     and t - focus_enemy.verified_t
@@ -1521,7 +1528,7 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
                                 local expected_pos = CopLogicAttack._get_expected_attention_position(data, my_data)
 
                                 if expected_pos
-                                        and can_team_ai_watch_position_while_running(
+                                        and can_team_ai_watch_position_while_moving(
                                                 data,
                                                 movement,
                                                 expected_pos
@@ -1542,7 +1549,7 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
                         if verified then
                             aim = true
                         elseif look_pos
-                                and can_team_ai_watch_position_while_running(
+                                and can_team_ai_watch_position_while_moving(
                                         data,
                                         movement,
                                         look_pos
@@ -1559,7 +1566,7 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
 
                     if aim then
                         if verified then
-                            set_team_ai_attention_on_unit(data, my_data, focus_enemy)
+                            set_team_ai_attention_on_unit(data, my_data, focus_enemy, current)
                         else
                             set_team_ai_attention_on_pos(data, my_data, focus_enemy, attention_pos)
                         end
@@ -1569,10 +1576,15 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
                 if aim then
                     my_data._bb_aim_stop_requested = nil
 
-                    if not my_data.shooting
-                            and not my_data.spooc_attack
+                    if my_data.spooc_attack or my_data.acting or my_data.reviving
+                            or movement:chk_action_forbidden("action")
+                    then
+                        shoot = false
+                    elseif not my_data.shooting
+                            and (not upper_type or upper_type == "idle")
                             and not anim_data.reload
-                            and not movement:chk_action_forbidden("action")
+                            and not anim_data.equip
+                            and not anim_data.melee
                     then
                         local shoot_action = {
                             body_part = 3,
@@ -1605,6 +1617,9 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
                     reset_team_ai_attention(data, my_data)
                 end
 
+                if data.internal_data ~= my_data or my_data.exiting then
+                    return
+                end
                 if shoot and not my_data.shooting then
                     shoot = false
                 end
@@ -1793,7 +1808,6 @@ installers["lib/units/enemies/cop/actions/upper_body/copactionreload"] = functio
                 and not is_bot_weapons_active()
         then
             local movement = self._ext_movement
-            -- Only replace a cached speed that matches the opposite combat setting.
             local old_speed = movement._reload_speed_multiplier
             if not is_reload_boost_active() then
                 old_speed = boosted_reload_speed(old_speed)
@@ -1813,6 +1827,10 @@ installers["lib/units/enemies/cop/actions/upper_body/copactionshoot"] = function
             CopActionShoot,
             "on_attention",
             function(original, self, attention, ...)
+                if self._bb_move_shoot_resume or self._bb_autofire_target then
+                    self._bb_move_shoot_resume = nil
+                    self._bb_autofire_target = nil
+                end
                 local result = original(self, attention, ...)
 
                 if attention
@@ -1826,12 +1844,83 @@ installers["lib/units/enemies/cop/actions/upper_body/copactionshoot"] = function
                 return result
             end)
 
-    local function install_reflex_ik_update_patch(method_name)
+    local function remember_interrupted_autofire(action, t, moving, previous_shoot_t)
+        local common = action._common_data
+        local data = action._ext_brain and action._ext_brain._logic_data
+        local internal = data and data.internal_data
+        local target = action._bb_autofire_target
+        if not internal or not alive(target) or common.is_suppressed
+                or not action._attention or action._attention.unit ~= target
+                or action._shoot_t <= t or previous_shoot_t > t
+        then
+            return
+        end
+
+        local turning = moving and common.allow_fire and not action._modifier_on
+        local starting_travel = not common.allow_fire and internal._bb_travel_fire_pending
+        if turning or starting_travel then
+            action._bb_move_shoot_resume = {
+                target = target,
+                weapon = action._weapon_base,
+                expires_t = t + CONSTANTS.MOVE_SHOOT_RESUME_WINDOW,
+                pause_t = action._shoot_t,
+                previous_shoot_t = previous_shoot_t,
+            }
+        end
+    end
+
+    local function try_resume_autofire(action, t, aimed)
+        local resume = action._bb_move_shoot_resume
+        local common = action._common_data
+        local anim = action._ext_anim
+        local data = action._ext_brain and action._ext_brain._logic_data
+        local internal = data and data.internal_data
+        local focus = data and data.attention_obj
+        local target = resume.target
+        local weapon = action._weapon_base
+
+        if t > resume.expires_t or action._shoot_t ~= resume.pause_t
+                or not internal or internal.exiting or internal.acting or internal.reviving
+                or data.cool or common.is_suppressed or anim.reload or anim.equip or anim.melee
+                or weapon ~= resume.weapon or weapon:clip_empty()
+                or not alive(target) or not focus or focus.unit ~= target or not focus.verified
+                or not common.allow_fire and not internal._bb_travel_fire_pending
+        then
+            action._bb_move_shoot_resume = nil
+            return
+        end
+        if not aimed or not common.allow_fire then
+            return
+        end
+
+        local damage = target:character_damage()
+        if action._ext_movement:chk_action_forbidden("action")
+                or damage and damage.dead and damage:dead()
+                or IntimidationSystem.is_attack_protected(target, t)
+                or not CombatHelper.can_fire_at(data, focus, nil, t)
+        then
+            action._bb_move_shoot_resume = nil
+            return
+        end
+
+        if weapon._next_fire_allowed and Application:time() < weapon._next_fire_allowed then
+            return
+        end
+        action._bb_move_shoot_resume = nil
+        action._shoot_t = resume.previous_shoot_t
+        action._mod_enable_t = 0
+    end
+
+    local function install_team_ai_ik_update_patch(method_name)
         install_method_patch(
                 CopActionShoot,
                 method_name,
                 function(original, self, target_vec, fwd_dot, t, ...)
                     local updated_target_vec = original(self, target_vec, fwd_dot, t, ...)
+
+                    if self._bb_move_shoot_resume then
+                        try_resume_autofire(self, t, updated_target_vec)
+                    end
 
                     if updated_target_vec
                             and BB:get("reflex", false)
@@ -1844,8 +1933,8 @@ installers["lib/units/enemies/cop/actions/upper_body/copactionshoot"] = function
                 end)
     end
 
-    install_reflex_ik_update_patch("_upd_ik_spine")
-    install_reflex_ik_update_patch("_upd_ik_r_arm")
+    install_team_ai_ik_update_patch("_upd_ik_spine")
+    install_team_ai_ik_update_patch("_upd_ik_r_arm")
 
     local function prepare_team_ai_continuous_autofire(action)
         if not action._automatic_weap
@@ -1868,17 +1957,18 @@ installers["lib/units/enemies/cop/actions/upper_body/copactionshoot"] = function
         return true
     end
 
-    local function update_team_ai_shoot_action(original, action, t, forced_lod)
-        if not forced_lod then
+    local function team_ai_shoot_lod()
+        return CONSTANTS.TEAMAI_SHOOT_LOD_FORCE
+    end
+
+    local function update_team_ai_shoot_action(original, action, t, moving)
+        local ext_base = action._ext_base
+        if not moving or ext_base:lod_stage() == CONSTANTS.TEAMAI_SHOOT_LOD_FORCE then
             return original(action, t)
         end
 
-        local ext_base = action._ext_base
         local original_lod_stage = rawget(ext_base, "lod_stage")
-
-        rawset(ext_base, "lod_stage", function()
-            return forced_lod
-        end)
+        rawset(ext_base, "lod_stage", team_ai_shoot_lod)
 
         local ok, result = pcall(original, action, t)
 
@@ -1901,21 +1991,22 @@ installers["lib/units/enemies/cop/actions/upper_body/copactionshoot"] = function
 
                 local continuous_autofire = prepare_team_ai_continuous_autofire(self)
                 local was_autofiring = self._autofiring ~= nil
-                local forced_lod = CombatHelper.is_team_ai_running(self._unit)
-                        and CONSTANTS.TEAMAI_SHOOT_LOD_FORCE
-                        or nil
-                local result = update_team_ai_shoot_action(
-                        original,
-                        self,
-                        t,
-                        forced_lod
-                )
+                local previous_shots = self._autoshots_fired
+                local previous_shoot_t = self._shoot_t
+                local data = self._ext_brain and self._ext_brain._logic_data
+                local moving = CombatHelper.is_team_ai_moving(self._unit, data and data.internal_data, self._ext_anim)
+                local result = update_team_ai_shoot_action(original, self, t, moving)
 
-                if continuous_autofire
-                        and not was_autofiring
-                        and self._autofiring ~= nil
-                then
-                    self._autofiring = math.huge
+                if continuous_autofire then
+                    if not was_autofiring and self._autofiring ~= nil then
+                        self._autofiring = math.huge
+                        self._bb_autofire_target = nil
+                    elseif was_autofiring and not self._autofiring then
+                        remember_interrupted_autofire(self, t, moving, previous_shoot_t)
+                        self._bb_autofire_target = nil
+                    elseif self._autofiring and self._autoshots_fired ~= previous_shots then
+                        self._bb_autofire_target = self._attention and self._attention.unit
+                    end
                 end
 
                 return result
