@@ -13,7 +13,6 @@ local clamp = Utils.clamp
 local game_time = Utils.game_time
 local are_units_foes = UnitOps.are_foes
 local play_net_redirect = UnitOps.play_redirect
-local is_surrendering = UnitOps.is_surrendering
 local get_combat_status = UnitOps.combat_status
 
 local CombatHelper = BB.CombatHelper
@@ -170,7 +169,7 @@ local function _native_priority_slot(data, attention_data, flags, distance, reac
     local near = distance < 800
     local has_alerted = alert_dt < 5
     local has_damaged = damage_dt < 2
-    local shielded = context.shield_blocked
+    local shielded = flags.shield and context.shield_blocked
     local priority_slot
 
     if attention_data.verified then
@@ -209,8 +208,6 @@ local function _filter_potential_targets(
         resolved_reactions
 )
     local ThreatAssessment = BB.ThreatAssessment
-    local IntimidationSystem = BB.IntimidationSystem
-
     local old_target_u_key = data._last_target_u_key and tostring(data._last_target_u_key)
     local last_target_t = data._last_target_t or 0
     local my_head = unit:movement():m_head_pos()
@@ -242,42 +239,34 @@ local function _filter_potential_targets(
             else
                 reaction = _resolve_reaction(data, attention_data, reaction_func)
             end
-            local coop_assignable, coop_trackable, valid_until, target_pos =
-                    _get_coop_visibility(attention_data, t)
-            target_pos = target_pos
-                    or attention_data.m_head_pos
-                    or attention_data.verified_pos
-            local dist = target_pos and mvector3.distance(my_head, target_pos)
-                    or attention_data.verified_dis
-                    or attention_data.dis
 
-            local coop_foe = coop_active
-                    and are_units_foes(unit, attention_data.unit)
-                    or false
-            coop_assignable = coop_foe and coop_assignable or false
-            coop_trackable = coop_foe and coop_trackable or false
+            if reaction and reaction >= AIAttentionObject.REACT_SHOOT then
+                local coop_assignable, coop_trackable, valid_until, target_pos =
+                        _get_coop_visibility(attention_data, t)
+                target_pos = target_pos
+                        or attention_data.m_head_pos
+                        or attention_data.verified_pos
+                local dist = target_pos and mvector3.distance(my_head, target_pos)
+                        or attention_data.verified_dis
+                        or attention_data.dis
 
-            if reaction
-                    and reaction >= AIAttentionObject.REACT_SHOOT
-                    and dist
-                    and dist > 0
-            then
-                local dom_t0 = BB.cops_to_intimidate[u_key_str]
-                local dom_active = dom_t0 and (t - dom_t0 < BB.grace_period)
+                local coop_foe = coop_active
+                        and are_units_foes(unit, attention_data.unit)
+                        or false
+                coop_assignable = coop_foe and coop_assignable or false
+                coop_trackable = coop_foe and coop_trackable or false
 
-                if dom_active then
-                    if not IntimidationSystem.is_valid_target(attention_data.unit, data, dist, false) then
-                        dom_active = false
-                    end
-                end
-
-                local is_in_surrender_state = is_surrendering(attention_data.unit)
-
-                if not dom_active and not is_in_surrender_state then
-                    local context = CombatHelper.target_context(unit, attention_data, target_pos)
+                if dist and dist > 0 then
+                    local check_fire_lane = coop_assignable
+                            and CombatHelper.can_fire_at(data, attention_data, reaction, t)
+                    local context = CombatHelper.target_context(
+                            unit,
+                            attention_data,
+                            target_pos,
+                            check_fire_lane
+                    )
                     local flags = context.flags
-                    coop_assignable = coop_assignable and not context.shield_blocked
-                            and CombatHelper.can_fire_at(data, attention_data)
+                    coop_assignable = check_fire_lane and not context.shield_blocked
                     local threat = ThreatAssessment.calculate_threat_value(
                             unit,
                             attention_data,
@@ -387,20 +376,34 @@ local function _filter_potential_targets(
     return potential_targets_map, force_unlock
 end
 
-local function _select_solo_target(data, potential_targets_map, old_target_u_key, t)
-    local best_local_target
-    local max_score = 0
+local function _is_better_solo_target(target, target_key, best, best_key)
+    local verified = not not target.data.verified
+    local best_verified = not not best.data.verified
+    if verified ~= best_verified then
+        return verified
+    elseif target.score ~= best.score then
+        return target.score > best.score
+    elseif target.priority_slot ~= best.priority_slot then
+        return target.priority_slot < best.priority_slot
+    end
 
-    for _, target in pairs(potential_targets_map) do
-        if target.score > max_score then
-            max_score = target.score
-            best_local_target = target
+    return target_key < best_key
+end
+
+local function _select_solo_target(data, potential_targets_map, old_target_u_key, t)
+    local best_target, best_key
+
+    for target_key, target in pairs(potential_targets_map) do
+        if target.score > 0
+                and (not best_target or _is_better_solo_target(target, target_key, best_target, best_key))
+        then
+            best_target, best_key = target, target_key
         end
     end
 
-    if best_local_target then
-        _update_target_lock(data, best_local_target.data.u_key, old_target_u_key, t)
-        return best_local_target.data, best_local_target.priority_slot, best_local_target.reaction
+    if best_target then
+        _update_target_lock(data, best_target.data.u_key, old_target_u_key, t)
+        return best_target.data, best_target.priority_slot, best_target.reaction
     end
 
     return nil, nil, nil
@@ -488,21 +491,26 @@ function CombatBehavior.find_priority_attention(
     local native_prio_slot
     local native_reaction
 
+    reaction_func = reaction_func or TeamAILogicBase._chk_reaction_to_attention_object
+    local function candidate_reaction(reaction_data, attention_data, stationary)
+        local reaction
+        if not BB.IntimidationSystem.is_attack_protected(attention_data.unit, t) then
+            reaction = reaction_func(reaction_data, attention_data, stationary)
+        end
+        if resolved_reactions then
+            resolved_reactions[attention_data] = reaction == nil and NIL_REACTION or reaction
+        end
+        return reaction
+    end
+
     if type(native_selector) == "function" then
         selectable_attention = _snapshot_attention_selection(attention_objects, t)
         resolved_reactions = {}
-        reaction_func = reaction_func or TeamAILogicBase._chk_reaction_to_attention_object
-
-        local function record_reaction(reaction_data, attention_data, stationary)
-            local reaction = reaction_func(reaction_data, attention_data, stationary)
-            resolved_reactions[attention_data] = reaction == nil and NIL_REACTION or reaction
-            return reaction
-        end
 
         native_attention, native_prio_slot, native_reaction = native_selector(
                 data,
                 attention_objects,
-                record_reaction
+                candidate_reaction
         )
     end
 
@@ -523,7 +531,7 @@ function CombatBehavior.find_priority_attention(
             unit,
             data,
             attention_objects,
-            reaction_func,
+            candidate_reaction,
             t,
             coop_active,
             selectable_attention,
@@ -579,6 +587,7 @@ function CombatBehavior.find_priority_attention(
     end
 
     local lock_active = data._target_lock_until and (t < data._target_lock_until)
+    local locked_target = old_target_u_key and potential_targets_map[old_target_u_key]
     local has_fireable_alternative = false
     if coop_active then
         for target_key, candidate in pairs(potential_targets_map) do
@@ -590,9 +599,15 @@ function CombatBehavior.find_priority_attention(
                 break
             end
         end
+    elseif lock_active and not force_unlock and locked_target and not locked_target.data.verified then
+        for _, candidate in pairs(potential_targets_map) do
+            if candidate.data.verified and candidate.score > 0 then
+                force_unlock = true
+                break
+            end
+        end
     end
 
-    local locked_target = old_target_u_key and potential_targets_map[old_target_u_key]
     local can_keep_locked_target = locked_target
             and (not coop_active
             or locked_target.coop_assignable
@@ -617,44 +632,16 @@ function CombatBehavior.find_priority_attention(
     return _select_coop_target(data, potential_targets_map, old_target_u_key, my_key_str, t)
 end
 
-local function _is_enemy_actively_firing(enemy_unit, my_unit)
-    if not alive(enemy_unit) then
-        return false, false
+local function _is_firing_near_unit(attention, unit)
+    if not attention then
+        return false
+    end
+    if UnitOps.attention_key(attention) == unit:key() then
+        return true
     end
 
-    local enemy_brain = enemy_unit:brain()
-    if not enemy_brain then
-        return false, false
-    end
-
-    local logic_data = enemy_brain._logic_data
-    if not logic_data then
-        return false, false
-    end
-
-    local internal_data = logic_data.internal_data
-    local anim_data = enemy_unit:anim_data()
-    local is_firing = internal_data and internal_data.firing == true
-            or anim_data and anim_data.fire == true
-            or false
-
-    local is_targeting_me = false
-    if is_firing and logic_data.attention_obj then
-        local att_obj = logic_data.attention_obj
-        if att_obj.unit and alive(att_obj.unit) then
-            if att_obj.unit == my_unit then
-                is_targeting_me = true
-            else
-                local my_pos = my_unit:movement():m_head_pos()
-                local att_pos = att_obj.m_head_pos or (att_obj.unit:movement() and att_obj.unit:movement():m_head_pos())
-                if att_pos and mvector3.distance(my_pos, att_pos) < 500 then
-                    is_targeting_me = true
-                end
-            end
-        end
-    end
-
-    return is_firing, is_targeting_me
+    local target_pos = attention.m_head_pos or UnitOps.head_pos(attention.unit)
+    return target_pos and mvector3.distance(unit:movement():m_head_pos(), target_pos) < 500
 end
 
 local function _scan_nearby_threats(data, unit)
@@ -675,18 +662,19 @@ local function _scan_nearby_threats(data, unit)
                 result.closest_dis = dis
             end
 
-            local is_firing, is_targeting_me = _is_enemy_actively_firing(u_char.unit, unit)
-            if is_firing then
+            local enemy = u_char.unit
+            local brain = enemy.brain and enemy:brain()
+            if CombatHelper.is_enemy_firing(enemy, brain) then
                 result.firing = result.firing + 1
                 if dis < result.closest_firing_dis then
                     result.closest_firing_dis = dis
                 end
-                if is_targeting_me and dis < result.closest_targeting_dis then
+                local flags = EnemyClassifier.classify(enemy, u_char)
+                local attention = CombatHelper.enemy_attention(enemy, brain, flags.turret)
+                if dis < result.closest_targeting_dis and _is_firing_near_unit(attention, unit) then
                     result.closest_targeting_dis = dis
                 end
-                if (EnemyClassifier.is_dozer(u_char.unit)
-                        or EnemyClassifier.is_taser(u_char.unit)
-                        or EnemyClassifier.is_cloaker(u_char.unit))
+                if (flags.dozer or flags.taser or flags.cloaker)
                         and dis < result.closest_dangerous_firing_dis
                 then
                     result.closest_dangerous_firing_dis = dis
@@ -963,43 +951,34 @@ function CombatBehavior.execute_melee_attack(data, criminal)
         return
     end
 
-    local best_melee_target
-    local best_melee_priority = 0
+    local max_distance_sq = CONSTANTS.MELEE_DISTANCE * CONSTANTS.MELEE_DISTANCE
+    local best_melee_target, melee_vec, shield_knock
 
     for _, u_char in pairs(data.detected_attention_objects) do
-        if u_char.identified
-                and alive(u_char.unit)
-                and are_units_foes(criminal, u_char.unit)
-                and not is_surrendering(u_char.unit)
-        then
-            if u_char.verified
-                    and u_char.verified_dis
-                    and u_char.verified_dis <= CONSTANTS.MELEE_DISTANCE
+        local unit = u_char.unit
+        local unit_pos = u_char.m_head_pos
+        if u_char.identified and u_char.verified and unit_pos and alive(unit) then
+            local distance_sq = mvector3.distance_sq(my_pos, unit_pos)
+            if distance_sq > 0 and distance_sq <= max_distance_sq
+                    and are_units_foes(criminal, unit)
+                    and not BB.IntimidationSystem.is_attack_protected(unit, data.t)
             then
-                local unit_pos = u_char.m_head_pos
-                if unit_pos then
-                    local vec = unit_pos - my_pos
-                    if mvector3.angle(vec, look_vec) <= CONSTANTS.MELEE_ANGLE then
-                        local melee_priority = 0
+                local vec = unit_pos - my_pos
+                if mvector3.angle(vec, look_vec) <= CONSTANTS.MELEE_ANGLE then
+                    if EnemyClassifier.is_shield(unit, u_char) then
+                        best_melee_target, melee_vec, shield_knock = u_char, vec, true
+                        break
+                    end
 
-                        if EnemyClassifier.is_shield(u_char.unit, u_char) then
-                            melee_priority = 10
-                        elseif not EnemyClassifier.is_special(u_char.unit, u_char) then
-                            local unit = u_char.unit
-                            local unit_inventory = unit:inventory()
-                            local unit_anim = unit:anim_data()
-                            if unit_inventory
-                                    and unit_inventory:get_weapon()
-                                    and unit_anim
-                                    and not unit_anim.hurt
-                            then
-                                melee_priority = 5
-                            end
-                        end
-
-                        if melee_priority > best_melee_priority then
-                            best_melee_priority = melee_priority
-                            best_melee_target = u_char
+                    if not best_melee_target and not EnemyClassifier.is_special(unit, u_char) then
+                        local unit_inventory = unit:inventory()
+                        local unit_anim = unit:anim_data()
+                        if unit_inventory
+                                and unit_inventory:get_weapon()
+                                and unit_anim
+                                and not unit_anim.hurt
+                        then
+                            best_melee_target, melee_vec = u_char, vec
                         end
                     end
                 end
@@ -1013,29 +992,31 @@ function CombatBehavior.execute_melee_attack(data, criminal)
 
     local unit = best_melee_target.unit
     local damage = unit:character_damage()
-    if not (damage and damage._HEALTH_INIT) then
+    if not (damage and damage._HEALTH_INIT and damage.damage_melee) then
         return
     end
 
-    local health_damage = math.ceil(damage._HEALTH_INIT / 2)
-    local vec = best_melee_target.m_head_pos - my_pos
     local unit_body = unit:body("body")
     if not unit_body then
         return
     end
 
+    local distance = mvector3.normalize(melee_vec)
     local col_ray = {
-        ray = vec,
+        ray = melee_vec,
         body = unit_body,
         position = best_melee_target.m_head_pos,
+        distance = distance,
     }
 
-    local target_is_shield = EnemyClassifier.is_shield(unit, best_melee_target)
+    local health_damage = shield_knock and 0 or math.ceil(damage._HEALTH_INIT / 2)
     local damage_info = {
         attacker_unit = criminal,
         weapon_unit = current_wep,
-        variant = target_is_shield and "melee" or "bullet",
-        damage = target_is_shield and 0 or health_damage,
+        variant = "melee",
+        damage = health_damage,
+        damage_effect = shield_knock and 1 or health_damage,
+        shield_knock = shield_knock,
         col_ray = col_ray,
         origin = my_pos,
     }
@@ -1044,14 +1025,7 @@ function CombatBehavior.execute_melee_attack(data, criminal)
         return
     end
 
-    if target_is_shield then
-        damage_info.damage_effect = 1
-        damage_info.shield_knock = true
-        damage:damage_melee(damage_info)
-    else
-        damage_info.knock_down = true
-        damage:damage_bullet(damage_info)
-    end
+    damage:damage_melee(damage_info)
 
     return _get_melee_retry_delay(data, weapon_base)
 end

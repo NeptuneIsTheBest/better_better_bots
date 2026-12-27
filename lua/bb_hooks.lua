@@ -3,6 +3,7 @@ local Utils = BB.Utils
 local CONSTANTS = BB.CONSTANTS
 local UnitOps = BB.UnitOps
 local CombatBehavior = BB.CombatBehavior
+local CombatHelper = BB.CombatHelper
 local IntimidationSystem = BB.IntimidationSystem
 local CoopCacheManager = BB.CoopCacheManager
 local EnemyClassifier = BB.EnemyClassifier
@@ -16,19 +17,88 @@ local StatusIcons = BB.StatusIcons
 local DebugOverlay = BB.DebugOverlay
 
 local install_method_patch = Utils.install_method_patch
+local install_method_override = Utils.install_method_override
 local game_time = Utils.game_time
 local is_team_ai = UnitOps.is_team_ai
 local unit_head_pos = UnitOps.head_pos
 local safe_say = UnitOps.say
 local move_shoot_watch_vec = Vector3()
 local move_shoot_walk_vec = Vector3()
-local DEFAULT_TEAM_AI_FIRE_RANGE = 500
 local AIM_ATTENTION_POS_EPSILON = CONSTANTS.AIM_ATTENTION_POS_EPSILON
 local AIM_ATTENTION_POS_EPSILON_SQ = AIM_ATTENTION_POS_EPSILON
         * AIM_ATTENTION_POS_EPSILON
 
 local function is_bot_weapons_active()
     return rawget(_G, "BotWeapons") ~= nil
+end
+
+local function is_reload_boost_active()
+    return BB:get("combat", false) and not is_bot_weapons_active()
+end
+
+local function boosted_reload_speed(multiplier)
+    return (multiplier or 1) * CONSTANTS.RELOAD_SPEED_MUL
+end
+
+local function refresh_looped_reload_settings(movement, action, boosted)
+    local old_mul = boosted and 1 or CONSTANTS.RELOAD_SPEED_MUL
+    if not action._looped_expire_t
+            and movement._looped_reload_time and movement._reload_speed_multiplier
+            and action._looped_expire_time == movement._looped_reload_time / old_mul
+            and action._reload_speed == movement._reload_speed_multiplier * old_mul
+    then
+        action._reload_speed = movement:get_reload_speed_multiplier()
+        action._looped_expire_time = movement:get_looped_reload_time()
+    end
+end
+
+local function pack_results(...)
+    return { n = select("#", ...), ... }
+end
+
+local function pcall_with_rescue_bag_check(movement, is_rescue, original, ...)
+    local previous = movement._bb_rescue_bag_drop
+    movement._bb_rescue_bag_drop = is_rescue or nil
+
+    local results = pack_results(pcall(original, ...))
+
+    movement._bb_rescue_bag_drop = previous
+    return results
+end
+
+local function mask_up_on_alert(data, alert_data)
+    if not data or not data.cool or not BB:get("maskup", false)
+            or not CopLogicBase.is_alert_aggressive(alert_data[1])
+    then
+        return
+    end
+
+    local unit = data.unit
+    local movement = alive(unit) and unit:movement()
+    if movement then
+        movement:set_cool(false)
+    end
+end
+
+local function listen_for_mask_up_explosions(brain)
+    if not brain._alert_listen_key then
+        return
+    end
+
+    local function on_explosion(alert_data)
+        if brain:is_active() and alert_data[5] ~= brain._unit then
+            mask_up_on_alert(brain._logic_data, alert_data)
+        end
+    end
+
+    local state = managers.groupai:state()
+    state:add_alert_listener(
+            brain._alert_listen_key,
+            on_explosion,
+            state:get_unit_type_filter("combatant"),
+            { explosion = true },
+            brain._unit:movement():m_head_pos()
+    )
 end
 
 local function is_team_ai_move_shoot_unit(unit)
@@ -63,70 +133,6 @@ local function request_team_ai_detection_update(data, t)
     )
 end
 
-local function get_valid_weapon_range(value)
-    return type(value) == "number" and value > 0 and value or nil
-end
-
-local function get_team_ai_running_fire_range(weapon_range)
-    local numeric_range = get_valid_weapon_range(weapon_range)
-    if numeric_range then
-        return numeric_range
-    end
-
-    if type(weapon_range) == "table" then
-        local range_key = CONSTANTS.MOVE_SHOOT_RUNNING_RANGE or "optimal"
-        local configured_range = get_valid_weapon_range(weapon_range[range_key])
-
-        if configured_range then
-            return configured_range
-        end
-
-        return get_valid_weapon_range(weapon_range.optimal)
-                or get_valid_weapon_range(weapon_range.close)
-                or get_valid_weapon_range(weapon_range.far)
-                or DEFAULT_TEAM_AI_FIRE_RANGE
-    end
-
-    return DEFAULT_TEAM_AI_FIRE_RANGE
-end
-
-local function is_team_ai_running(unit, my_data)
-    local lower_body_action = unit:movement():get_action(2)
-
-    if lower_body_action then
-        if lower_body_action:type() ~= "walk" then
-            return false
-        end
-
-        return not lower_body_action:stopping()
-                and lower_body_action:haste() == "run"
-    end
-
-    local advancing = my_data and my_data.advancing
-
-    if advancing then
-        return not advancing:stopping() and advancing:haste() == "run"
-    end
-
-    local anim_data = unit:anim_data()
-
-    return anim_data and anim_data.run or false
-end
-
-local function get_team_ai_attention_distance(data, focus_enemy)
-    local distance = focus_enemy and (focus_enemy.verified_dis or focus_enemy.dis)
-
-    if type(distance) == "number" and distance >= 0 then
-        return distance
-    end
-
-    if data and data.m_pos and focus_enemy and focus_enemy.m_pos then
-        return mvector3.distance(data.m_pos, focus_enemy.m_pos)
-    end
-
-    return math.huge
-end
-
 local function can_team_ai_watch_position_while_running(data, movement, watch_pos)
     local walk_to_pos = movement and movement:get_walk_to_pos()
 
@@ -157,18 +163,8 @@ local function can_team_ai_watch_position_while_running(data, movement, watch_po
     return watch_pos_dis < 500 or (watch_pos_dis < 1000 and watch_walk_dot > 0.85)
 end
 
-local function get_team_ai_attention_key(focus_enemy)
-    if focus_enemy.u_key then
-        return focus_enemy.u_key
-    end
-
-    local focus_unit = focus_enemy.unit
-
-    return alive(focus_unit) and focus_unit:key() or nil
-end
-
 local function set_team_ai_attention_on_unit(data, my_data, focus_enemy)
-    local attention_key = get_team_ai_attention_key(focus_enemy)
+    local attention_key = UnitOps.attention_key(focus_enemy)
 
     if my_data._bb_aim_attention_kind ~= "unit"
             or my_data._bb_aim_attention_key ~= attention_key
@@ -184,7 +180,7 @@ local function set_team_ai_attention_on_unit(data, my_data, focus_enemy)
 end
 
 local function set_team_ai_attention_on_pos(data, my_data, focus_enemy, attention_pos)
-    local attention_key = get_team_ai_attention_key(focus_enemy)
+    local attention_key = UnitOps.attention_key(focus_enemy)
     local cached_pos = my_data._bb_aim_attention_pos
     local needs_update = my_data._bb_aim_attention_kind ~= "pos"
             or my_data._bb_aim_attention_key ~= attention_key
@@ -214,19 +210,12 @@ local function reset_team_ai_attention(data, my_data)
     my_data._bb_aim_attention_pos = nil
 end
 
-local function clear_team_ai_attention_cache(my_data)
-    my_data._bb_aim_attention_kind = nil
-    my_data._bb_aim_attention_key = nil
-    my_data._bb_aim_attention_pos = nil
-    my_data._bb_aim_stop_requested = nil
-end
-
 local function reconcile_team_ai_combat_runtime(movement, my_data)
     local runtime_attention = movement:attention()
 
     if not runtime_attention then
         my_data.attention_unit = nil
-        clear_team_ai_attention_cache(my_data)
+        UnitOps.clear_aim_cache(my_data)
     elseif runtime_attention.unit then
         local runtime_key = runtime_attention.u_key or runtime_attention.unit:key()
 
@@ -236,7 +225,7 @@ local function reconcile_team_ai_combat_runtime(movement, my_data)
                 and (my_data._bb_aim_attention_kind ~= "unit"
                 or my_data._bb_aim_attention_key ~= runtime_key)
         then
-            clear_team_ai_attention_cache(my_data)
+            UnitOps.clear_aim_cache(my_data)
         end
     else
         local runtime_pos = runtime_attention.pos
@@ -250,7 +239,7 @@ local function reconcile_team_ai_combat_runtime(movement, my_data)
                 or mvector3.distance_sq(cached_pos, runtime_pos)
                 >= AIM_ATTENTION_POS_EPSILON_SQ)
         then
-            clear_team_ai_attention_cache(my_data)
+            UnitOps.clear_aim_cache(my_data)
         end
     end
 
@@ -373,7 +362,10 @@ Hooks:Add("LocalizationManagerPostInit", "BB_LocalizationManager_PostInit", func
 
     loc:load_localization_file(BB._path .. "loc/english.txt", false)
 end)
-if RequiredScript == "lib/managers/group_ai_states/groupaistatebase" then
+
+local installers = {}
+
+installers["lib/managers/group_ai_states/groupaistatebase"] = function()
     Hooks:PostHook(GroupAIStateBase, "init", "BB_GroupAIStateBase_init_ApplyRuntimeSettings", function(self, ...)
         RuntimeSettings:apply_all()
     end)
@@ -461,7 +453,7 @@ if RequiredScript == "lib/managers/group_ai_states/groupaistatebase" then
             return original(self, ...)
         end)
 
-        Hooks:OverrideFunction(GroupAIStateBase, "_get_balancing_multiplier", function(self, balance_multipliers, ...)
+        install_method_override(GroupAIStateBase, "_get_balancing_multiplier", function(self, balance_multipliers, ...)
             if not balance_multipliers then return 1 end
             local nr_crim = 0
             for _, u_data in pairs(self:all_char_criminals()) do
@@ -476,7 +468,7 @@ if RequiredScript == "lib/managers/group_ai_states/groupaistatebase" then
     end
 end
 
-if RequiredScript == "lib/managers/hudmanagerpd2" then
+installers["lib/managers/hudmanagerpd2"] = function()
     Hooks:PostHook(
             HUDManager,
             "set_ai_stopped",
@@ -486,7 +478,7 @@ if RequiredScript == "lib/managers/hudmanagerpd2" then
             end)
 end
 
-if RequiredScript == "lib/units/player_team/teamaibase" then
+installers["lib/units/player_team/teamaibase"] = function()
     if Network:is_server() then
         Hooks:PostHook(TeamAIBase, "post_init", "BB_TeamAIBase_postInit_SetupUpgrades", function(self, ...)
             self._upgrades = self._upgrades or {}
@@ -501,12 +493,20 @@ if RequiredScript == "lib/units/player_team/teamaibase" then
                 "civ_intimidation_mul",
             }
 
+            local values = tweak_data.upgrades and tweak_data.upgrades.values
+            local player_values = values and values.player
             for _, upgrade in ipairs(upgrades) do
-                self:set_upgrade_value("player", upgrade, 1)
+                local levels = player_values and player_values[upgrade]
+                if type(levels) == "table" and levels[1] ~= nil then
+                    self:set_upgrade_value("player", upgrade, 1)
+                elseif self._upgrades.player and self._upgrade_levels.player then
+                    self._upgrades.player[upgrade] = nil
+                    self._upgrade_levels.player[upgrade] = nil
+                end
             end
         end)
 
-        function TeamAIBase:set_upgrade_value(category, upgrade, level)
+        install_method_override(TeamAIBase, "set_upgrade_value", function(self, category, upgrade, level)
             self._upgrades = self._upgrades or {}
             self._upgrades[category] = self._upgrades[category] or {}
 
@@ -516,19 +516,19 @@ if RequiredScript == "lib/units/player_team/teamaibase" then
             self._upgrade_levels = self._upgrade_levels or {}
             self._upgrade_levels[category] = self._upgrade_levels[category] or {}
             self._upgrade_levels[category][upgrade] = level or 1
-        end
+        end)
 
-        function TeamAIBase:upgrade_value(category, upgrade)
+        install_method_override(TeamAIBase, "upgrade_value", function(self, category, upgrade)
             return self._upgrades and self._upgrades[category] and self._upgrades[category][upgrade]
-        end
+        end)
 
-        function TeamAIBase:upgrade_level(category, upgrade)
+        install_method_override(TeamAIBase, "upgrade_level", function(self, category, upgrade)
             return self._upgrade_levels and self._upgrade_levels[category] and self._upgrade_levels[category][upgrade]
-        end
+        end)
     end
 end
 
-if RequiredScript == "lib/units/player_team/teamaidamage" then
+installers["lib/units/player_team/teamaidamage"] = function()
     if Network:is_server() then
         local health_multipliers = { nil, 2, 3 }
 
@@ -602,7 +602,7 @@ if RequiredScript == "lib/units/player_team/teamaidamage" then
                 return result
         end)
 
-        Hooks:OverrideFunction(TeamAIDamage, "friendly_fire_hit", function(self)
+        install_method_override(TeamAIDamage, "friendly_fire_hit", function(self)
             return
         end)
 
@@ -628,7 +628,7 @@ if RequiredScript == "lib/units/player_team/teamaidamage" then
     end
 end
 
-if RequiredScript == "lib/network/handlers/unitnetworkhandler" then
+installers["lib/network/handlers/unitnetworkhandler"] = function()
     Hooks:PostHook(UnitNetworkHandler, "set_health", "BB_Coop_PlayerHealth", function(self, unit, percent, max_mul, sender)
         if Network:is_server() and alive(unit)
                 and self._verify_gamestate(self._gamestate_filter.any_ingame)
@@ -724,15 +724,28 @@ if RequiredScript == "lib/network/handlers/unitnetworkhandler" then
             end)
 end
 
-if RequiredScript == "lib/units/interactions/interactionext" then
-    if Network:is_server() then
-        local function pack_results(...)
-            local results = { ... }
-            results.n = select("#", ...)
+installers["lib/units/beings/player/states/playerbleedout"] = function()
+    if not Network:is_server() then
+        return
+    end
 
-            return results
+    install_method_patch(
+            PlayerBleedOut,
+            "on_rescue_SO_administered",
+            function(original, self, revive_SO_data, receiver_unit, ...)
+        local results = pcall_with_rescue_bag_check(
+                receiver_unit:movement(), true, original, self, revive_SO_data, receiver_unit, ...
+        )
+        if not results[1] then
+            error(results[2], 0)
         end
 
+        return unpack(results, 2, results.n)
+    end)
+end
+
+installers["lib/units/interactions/interactionext"] = function()
+    if Network:is_server() then
         Hooks:PostHook(
                 ReviveInteractionExt,
                 "_at_interact_start",
@@ -816,7 +829,11 @@ if RequiredScript == "lib/units/interactions/interactionext" then
     end
 end
 
-if RequiredScript == "lib/managers/criminalsmanager" then
+local configured_characters
+local configured_gang_weapon
+local configured_manager
+
+installers["lib/managers/criminalsmanager"] = function()
     Hooks:PostHook(
             CriminalsManager,
             "on_peer_left",
@@ -838,12 +855,19 @@ if RequiredScript == "lib/managers/criminalsmanager" then
             return original(self, unit, ...)
     end)
 
-    local char_preset = tweak_data.character.presets
+    local characters = tweak_data.character
+    if characters ~= configured_characters then
+        configured_characters = characters
+        configured_gang_weapon = nil
+        configured_manager = nil
+    end
+
+    local char_preset = characters.presets
     local gang_weapon = char_preset.weapon
             and (char_preset.weapon.bot_weapons or char_preset.weapon.gang_member)
 
-    if gang_weapon then
-        for _, v in pairs(tweak_data.character) do
+    if gang_weapon and gang_weapon ~= configured_gang_weapon then
+        for _, v in pairs(characters) do
             if type(v) == "table" and v.access == "teamAI1" then
                 v.no_run_start = true
                 v.no_run_stop = true
@@ -862,13 +886,16 @@ if RequiredScript == "lib/managers/criminalsmanager" then
         end
     end
 
-    if Network:is_server() then
+    configured_gang_weapon = gang_weapon
+
+    if Network:is_server() and configured_manager ~= CriminalsManager then
         RuntimeSettings:apply_all()
+        configured_manager = CriminalsManager
     end
 end
 
-if RequiredScript == "lib/tweak_data/playertweakdata" then
-    Hooks:OverrideFunction(PlayerTweakData, "_set_singleplayer", function(self, ...)
+installers["lib/tweak_data/playertweakdata"] = function()
+    install_method_override(PlayerTweakData, "_set_singleplayer", function(self, ...)
         return
     end)
 end
@@ -916,7 +943,7 @@ local function record_team_ai_weapon_shot(self)
     end
 end
 
-if RequiredScript == "lib/units/weapons/newnpcraycastweaponbase" then
+installers["lib/units/weapons/newnpcraycastweaponbase"] = function()
     Hooks:PostHook(
             NewNPCRaycastWeaponBase,
             "setup",
@@ -937,7 +964,7 @@ if RequiredScript == "lib/units/weapons/newnpcraycastweaponbase" then
     )
 end
 
-if RequiredScript == "lib/units/weapons/npcraycastweaponbase" then
+installers["lib/units/weapons/npcraycastweaponbase"] = function()
     Hooks:PostHook(
             NPCRaycastWeaponBase,
             "setup",
@@ -958,7 +985,7 @@ if RequiredScript == "lib/units/weapons/npcraycastweaponbase" then
     )
 end
 
-if RequiredScript == "lib/units/player_team/teamaimovement" then
+installers["lib/units/player_team/teamaimovement"] = function()
     if Network:is_server() then
         install_method_patch(
                 TeamAIMovement,
@@ -988,12 +1015,14 @@ if RequiredScript == "lib/units/player_team/teamaimovement" then
             local settings = Global.game_settings
             local is_non_public = settings.permission and settings.permission ~= "public"
             local is_offline = settings.single_player
+            local cuff_enabled = BB:get("clkarrest", false) and (is_non_public or is_offline)
 
-            if BB:get("clkarrest", false) and (is_non_public or is_offline) then
-                return self:on_cuffed()
+            if not cuff_enabled or managers.player:is_custom_cooldown_not_active("team", "crew_ai_counter_strike") then
+                return original(self, ...)
             end
 
-            return original(self, ...)
+            self:on_cuffed()
+            return true
         end)
     end
 
@@ -1066,12 +1095,51 @@ if RequiredScript == "lib/units/player_team/teamaimovement" then
             "get_reload_speed_multiplier",
             function(original, self, ...)
                 local multiplier = original(self, ...)
-                if BB:get("combat", false)
-                        and not is_bot_weapons_active()
-                then
-                    return (multiplier or 1) * CONSTANTS.RELOAD_SPEED_MUL
+                if not self._bb_reload_speed_applied and is_reload_boost_active() then
+                    return boosted_reload_speed(multiplier)
                 end
                 return multiplier
+            end)
+
+    install_method_patch(
+            TeamAIMovement,
+            "get_looped_reload_time",
+            function(original, self, ...)
+                local duration = original(self, ...)
+                if duration and is_reload_boost_active() then
+                    return duration / CONSTANTS.RELOAD_SPEED_MUL
+                end
+                return duration
+            end)
+
+    install_method_patch(
+            TeamAIMovement,
+            "anim_clbk_start_reload_looped",
+            function(original, self, ...)
+                local action = self:get_action(3)
+                if self._bb_reload_speed_applied or not (action and action._looped_expire_time) then
+                    return original(self, ...)
+                end
+
+                local boosted = is_reload_boost_active()
+                refresh_looped_reload_settings(self, action, boosted)
+
+                local speed = action._reload_speed
+                local previous = self._reload_speed_multiplier
+                if not boosted or not speed or speed == previous then
+                    return original(self, ...)
+                end
+
+                self._bb_reload_speed_applied = true
+                self._reload_speed_multiplier = speed
+                local results = pack_results(pcall(original, self, ...))
+                self._reload_speed_multiplier = previous
+                self._bb_reload_speed_applied = nil
+
+                if not results[1] then
+                    error(results[2], 0)
+                end
+                return unpack(results, 2, results.n)
             end)
 
     if Network:is_server() then
@@ -1079,22 +1147,18 @@ if RequiredScript == "lib/units/player_team/teamaimovement" then
                 TeamAIMovement,
                 "throw_bag",
                 function(original, self, ...)
-            if self:carrying_bag() then
-                local carry_type_tweak = self:carry_type_tweak()
-                if carry_type_tweak and managers.player then
-                    local data = self._ext_brain and self._ext_brain._logic_data
-                    local objective = data and data.objective
+            local target_unit, reason = ...
+            if self._bb_rescue_bag_drop and target_unit == nil and reason == nil then
+                self._bb_rescue_bag_drop = nil
 
-                    if objective and objective.type == "revive" then
-                        local no_cooldown = managers.player:is_custom_cooldown_not_active(
-                                "team",
-                                "crew_inspire"
-                        )
-
-                        if no_cooldown or carry_type_tweak.can_run then
-                            return
-                        end
-                    end
+                local damage = self._unit:character_damage()
+                local carry_type = self:carrying_bag() and self:carry_type_tweak()
+                if damage and not damage:need_revive() and not damage:dead()
+                        and carry_type and managers.player
+                        and (carry_type.can_run
+                            or managers.player:is_custom_cooldown_not_active("team", "crew_inspire"))
+                then
+                    return
                 end
             end
 
@@ -1103,22 +1167,17 @@ if RequiredScript == "lib/units/player_team/teamaimovement" then
     end
 end
 
-if RequiredScript == "lib/units/player_team/logics/teamailogicidle" then
+installers["lib/units/player_team/logics/teamailogicidle"] = function()
         if Network:is_server() then
-            local native_priority_attention = Hooks:GetFunction(
-                    TeamAILogicIdle,
-                    "_get_priority_attention"
-            )
-
-            Hooks:OverrideFunction(
+            install_method_patch(
                     TeamAILogicIdle,
                     "_get_priority_attention",
-                    function(data, attention_objects, reaction_func)
+                    function(original, data, attention_objects, reaction_func)
                 local attention, priority_slot, reaction = CombatBehavior.find_priority_attention(
                         data,
                         attention_objects,
                         reaction_func,
-                        native_priority_attention
+                        original
                 )
 
                 if data.name == "assault"
@@ -1164,26 +1223,12 @@ if RequiredScript == "lib/units/player_team/logics/teamailogicidle" then
                     TeamAILogicIdle,
                     "on_alert",
                     "BB_TeamAILogicIdle_onAlert_MaskUp",
-                    function(data, alert_data, ...)
-                        if not BB:get("maskup", false) then
-                            return
-                        end
-
-                        if data.cool then
-                            local alert_type = alert_data[1]
-                            if CopLogicBase.is_alert_aggressive(alert_type) then
-                                local unit = data.unit
-                                if alive(unit) and unit:movement() then
-                                    unit:movement():set_cool(false)
-                                end
-                            end
-                        end
-                    end
+                    mask_up_on_alert
             )
     end
 end
 
-if RequiredScript == "lib/units/player_team/logics/teamailogictravel" then
+installers["lib/units/player_team/logics/teamailogictravel"] = function()
         if Network:is_server() then
             install_method_patch(
                     TeamAILogicTravel,
@@ -1200,7 +1245,7 @@ if RequiredScript == "lib/units/player_team/logics/teamailogictravel" then
                 return original(data, objective, ...)
             end)
 
-            Hooks:OverrideFunction(
+            install_method_override(
                     TeamAILogicTravel,
                     "_upd_enemy_detection",
                     function(data)
@@ -1220,7 +1265,6 @@ if RequiredScript == "lib/units/player_team/logics/teamailogictravel" then
                         max_reaction
                 )
 
-                -- Detection and action callbacks can replace the logic while this task is running.
                 if not is_current_team_ai_travel(data, my_data, logic) then
                     return
                 end
@@ -1342,10 +1386,10 @@ if RequiredScript == "lib/units/player_team/logics/teamailogictravel" then
     end
 end
 
-if RequiredScript == "lib/units/enemies/cop/logics/coplogicattack" then
-        if Network:is_server() then
-            local missing_turn_callbacks = setmetatable({}, { __mode = "k" })
+local missing_turn_callbacks = setmetatable({}, { __mode = "k" })
 
+installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
+        if Network:is_server() then
             install_method_patch(
                     CopLogicAttack,
                     "_chk_wants_to_take_cover",
@@ -1366,6 +1410,16 @@ if RequiredScript == "lib/units/enemies/cop/logics/coplogicattack" then
                         and is_team_ai_move_shoot_unit(data.unit)
                 then
                     DebugOverlay:record_fire_decision(shoot, aim, data, my_data)
+                end
+            end)
+
+            Hooks:PostHook(
+                    CopLogicAttack,
+                    "aim_allow_fire",
+                    "BB_CopLogicAttack_aimAllowFire_Coop",
+                    function(shoot, aim, data, my_data)
+                if is_team_ai_move_shoot_unit(data.unit) then
+                    BB.CoopSystem.record_attention(data)
                 end
             end)
 
@@ -1406,25 +1460,37 @@ if RequiredScript == "lib/units/enemies/cop/logics/coplogicattack" then
 
                 reconcile_team_ai_combat_runtime(movement, my_data)
 
-                if not is_team_ai_running(unit, my_data) then
-                    clear_team_ai_attention_cache(my_data)
+                local focus_enemy = data.attention_obj
+                local anim_data = unit:anim_data()
+                if not CombatHelper.is_team_ai_running(unit, my_data, anim_data) then
+                    UnitOps.clear_aim_cache(my_data)
+
+                    if focus_enemy and (focus_enemy.verified or focus_enemy.nearly_visible)
+                            and not CombatHelper.native_aim_ranges(data, focus_enemy, anim_data)
+                    then
+                        return CopLogicAttack.aim_allow_fire(false, false, data, my_data)
+                    end
+
+                    -- TeamAILogicTravel can supply a scalar, but native aim indexes the range.
+                    local range = my_data.weapon_range
+                    if type(range) == "number" and range > 0 then
+                        my_data.weapon_range = { close = range, optimal = range, far = range }
+                    end
 
                     return original(data, my_data)
                 end
 
-                local focus_enemy = data.attention_obj
                 local reaction = focus_enemy and focus_enemy.reaction
                 local focus_unit = focus_enemy and focus_enemy.unit
                 local focus_alive = alive(focus_unit)
                 local brain = unit:brain()
-                local anim_data = unit:anim_data()
                 local shoot = false
                 local aim = false
                 local attention_pos
 
                 if focus_alive and type(reaction) == "number" then
-                    local running_range = get_team_ai_running_fire_range(my_data.weapon_range)
-                    local target_dis = get_team_ai_attention_distance(data, focus_enemy)
+                    local running_range = CombatHelper.running_fire_range(my_data.weapon_range)
+                    local target_dis = CombatHelper.attention_distance(data, focus_enemy)
                     local verified = focus_enemy.verified == true
                     local look_pos = focus_enemy.last_verified_pos or focus_enemy.verified_pos
 
@@ -1548,9 +1614,9 @@ if RequiredScript == "lib/units/enemies/cop/logics/coplogicattack" then
         end
     end
 
-if RequiredScript == "lib/units/player_team/logics/teamailogicassault" then
+installers["lib/units/player_team/logics/teamailogicassault"] = function()
         if Network:is_server() then
-            TeamAILogicAssault.check_smart_reload = CombatBehavior.check_smart_reload
+            install_method_override(TeamAILogicAssault, "check_smart_reload", CombatBehavior.check_smart_reload)
 
             Hooks:PostHook(
                     TeamAILogicAssault,
@@ -1570,7 +1636,7 @@ if RequiredScript == "lib/units/player_team/logics/teamailogicassault" then
                     end
             )
 
-            Hooks:OverrideFunction(TeamAILogicAssault, "find_enemy_to_mark", function()
+            install_method_override(TeamAILogicAssault, "find_enemy_to_mark", function()
                 return nil
             end)
 
@@ -1691,7 +1757,7 @@ if RequiredScript == "lib/units/player_team/logics/teamailogicassault" then
         end
     end
 
-if RequiredScript == "lib/units/player_team/logics/teamailogicbase" then
+installers["lib/units/player_team/logics/teamailogicbase"] = function()
         if Network:is_server() then
             Hooks:PostHook(
                     TeamAILogicBase,
@@ -1705,7 +1771,7 @@ if RequiredScript == "lib/units/player_team/logics/teamailogicbase" then
         end
     end
 
-if RequiredScript == "lib/units/enemies/cop/actions/upper_body/copactionreload" then
+installers["lib/units/enemies/cop/actions/upper_body/copactionreload"] = function()
     install_method_patch(
             CopActionReload,
             "init",
@@ -1716,9 +1782,33 @@ if RequiredScript == "lib/units/enemies/cop/actions/upper_body/copactionreload" 
 
         return original(self, action_desc, common_data, ...)
     end)
+
+    install_method_patch(
+            CopActionReload,
+            "_play_reload",
+            function(original, self, ...)
+        if not self._looped_expire_time
+                and self:type() == "shoot"
+                and is_team_ai(self._unit)
+                and not is_bot_weapons_active()
+        then
+            local movement = self._ext_movement
+            -- Only replace a cached speed that matches the opposite combat setting.
+            local old_speed = movement._reload_speed_multiplier
+            if not is_reload_boost_active() then
+                old_speed = boosted_reload_speed(old_speed)
+            end
+
+            if self._reload_speed == old_speed then
+                self._reload_speed = movement:get_reload_speed_multiplier()
+            end
+        end
+
+        return original(self, ...)
+    end)
 end
 
-if RequiredScript == "lib/units/enemies/cop/actions/upper_body/copactionshoot" then
+installers["lib/units/enemies/cop/actions/upper_body/copactionshoot"] = function()
     install_method_patch(
             CopActionShoot,
             "on_attention",
@@ -1811,7 +1901,7 @@ if RequiredScript == "lib/units/enemies/cop/actions/upper_body/copactionshoot" t
 
                 local continuous_autofire = prepare_team_ai_continuous_autofire(self)
                 local was_autofiring = self._autofiring ~= nil
-                local forced_lod = is_team_ai_running(self._unit)
+                local forced_lod = CombatHelper.is_team_ai_running(self._unit)
                         and CONSTANTS.TEAMAI_SHOOT_LOD_FORCE
                         or nil
                 local result = update_team_ai_shoot_action(
@@ -1878,7 +1968,7 @@ if RequiredScript == "lib/units/enemies/cop/actions/upper_body/copactionshoot" t
     )
 end
 
-if RequiredScript == "lib/units/enemies/cop/copbrain" then
+installers["lib/units/enemies/cop/copbrain"] = function()
         if Network:is_server() then
             Hooks:PostHook(CopBrain, "convert_to_criminal", "BB_CopBrain_convertToCriminal_SetCharTweak", function(self, ...)
                 BB.CoopSystem.remove_target(self._unit:key())
@@ -1892,12 +1982,12 @@ if RequiredScript == "lib/units/enemies/cop/copbrain" then
         end
     end
 
-if RequiredScript == "lib/units/enemies/cop/copdamage" then
+installers["lib/units/enemies/cop/copdamage"] = function()
         if Network:is_server() then
             local function handle_taser_damage(self, variant)
                 if variant == "taser_tased" or variant == 5 then
                     if not EnemyClassifier.is_special(self._unit) then
-                        BB:add_cop_to_intimidation_list(self._unit:key())
+                        BB:add_cop_to_intimidation_list(self._unit:key(), self._unit)
                     end
                 end
             end
@@ -1979,7 +2069,7 @@ if RequiredScript == "lib/units/enemies/cop/copdamage" then
         end
     end
 
-if RequiredScript == "lib/units/enemies/cop/logics/coplogicbase" then
+installers["lib/units/enemies/cop/logics/coplogicbase"] = function()
         if Network:is_server() then
             local REACT_COMBAT = AIAttentionObject.REACT_COMBAT
             local REACT_IDLE = AIAttentionObject.REACT_IDLE
@@ -2485,10 +2575,43 @@ if RequiredScript == "lib/units/enemies/cop/logics/coplogicbase" then
 
                 return delay
             end)
+
+            local function intimidation_multiplier(base, upgrade)
+                local value = base:upgrade_value("player", upgrade)
+                return type(value) == "number" and value > 0 and value < math.huge and value or 1
+            end
+
+            install_method_patch(
+                    CopLogicBase,
+                    "_evaluate_reason_to_surrender",
+                    function(original, data, my_data, aggressor_unit, ...)
+                local hold_chance = original(data, my_data, aggressor_unit, ...)
+                if type(hold_chance) ~= "number" or hold_chance <= 0 or hold_chance >= 1
+                        or not is_team_ai(aggressor_unit)
+                then
+                    return hold_chance
+                end
+
+                local base = aggressor_unit:base()
+                if not base or base.is_local_player or base.is_husk_player
+                        or type(base.upgrade_value) ~= "function"
+                then
+                    return hold_chance
+                end
+
+                local enabled = base:upgrade_value("player", "intimidate_enemies")
+                if not enabled or enabled == 0 then
+                    return hold_chance
+                end
+
+                local multiplier = intimidation_multiplier(base, "empowered_intimidation_mul")
+                        * intimidation_multiplier(base, "intimidation_multiplier")
+                return hold_chance ^ multiplier
+            end)
         end
     end
 
-if RequiredScript == "lib/units/enemies/cop/logics/coplogicidle" then
+installers["lib/units/enemies/cop/logics/coplogicidle"] = function()
         if Network:is_server() then
             install_method_patch(
                     CopLogicIdle,
@@ -2504,10 +2627,9 @@ if RequiredScript == "lib/units/enemies/cop/logics/coplogicidle" then
 
                     if surrender then
                         BB:clear_cop_state(u_key)
-                        BB.CoopSystem.remove_target(u_key)
                     end
 
-                    BB:add_cop_to_intimidation_list(u_key)
+                    BB:add_cop_to_intimidation_list(u_key, unit, surrender)
                 end
                 return surrender
             end)
@@ -2525,7 +2647,7 @@ if RequiredScript == "lib/units/enemies/cop/logics/coplogicidle" then
         end
     end
 
-if RequiredScript == "lib/setups/gamesetup" then
+installers["lib/setups/gamesetup"] = function()
     Hooks:PostHook(
             GameSetup,
             "update",
@@ -2548,7 +2670,7 @@ if RequiredScript == "lib/setups/gamesetup" then
     )
 end
 
-if RequiredScript == "lib/managers/mission/elementmissionend" then
+installers["lib/managers/mission/elementmissionend"] = function()
         if Network:is_server() then
             install_method_patch(
                     ElementMissionEnd,
@@ -2579,8 +2701,15 @@ if RequiredScript == "lib/managers/mission/elementmissionend" then
         end
     end
 
-if RequiredScript == "lib/units/player_team/teamaibrain" then
+installers["lib/units/player_team/teamaibrain"] = function()
         if Network:is_server() then
+            Hooks:PostHook(
+                    TeamAIBrain,
+                    "post_init",
+                    "BB_TeamAIBrain_postInit_MaskUpExplosions",
+                    listen_for_mask_up_explosions
+            )
+
             Hooks:PostHook(
                     TeamAIBrain,
                     "on_cop_neutralized",
@@ -2606,17 +2735,19 @@ if RequiredScript == "lib/units/player_team/teamaibrain" then
                     "on_long_dis_interacted",
                     function(original, self, amount, other_unit, secondary, ...)
                 local previous_objective = self:objective()
+                local movement = self._unit:movement()
+                local is_rescue = not secondary and movement:carrying_bag()
+                        and RescueCoordinator.target_needs_help(other_unit)
                 HoldPosition:begin_long_distance_interaction(self._unit, other_unit, secondary)
 
-                local results = {
-                    pcall(original, self, amount, other_unit, secondary, ...)
-                }
+                local results = pcall_with_rescue_bag_check(
+                        movement, is_rescue, original, self, amount, other_unit, secondary, ...
+                )
 
                 HoldPosition:end_long_distance_interaction(self._unit)
 
-                local ok = table.remove(results, 1)
-                if not ok then
-                    error(results[1], 0)
+                if not results[1] then
+                    error(results[2], 0)
                 end
 
                 ProactiveAttack:on_long_distance_interacted(
@@ -2626,7 +2757,7 @@ if RequiredScript == "lib/units/player_team/teamaibrain" then
                         previous_objective
                 )
 
-                return unpack(results)
+                return unpack(results, 2, results.n)
             end)
 
             Hooks:PostHook(TeamAIBrain, "_reset_logic_data", "BB_TeamAIBrain_resetLogicData_AddTurretMask", function(self)
@@ -2638,7 +2769,7 @@ if RequiredScript == "lib/units/player_team/teamaibrain" then
         end
     end
 
-if RequiredScript == "lib/units/equipment/sentry_gun/sentrygunbase" then
+installers["lib/units/equipment/sentry_gun/sentrygunbase"] = function()
     Hooks:PostHook(
             SentryGunBase,
             "activate_as_module",
@@ -2647,3 +2778,5 @@ if RequiredScript == "lib/units/equipment/sentry_gun/sentrygunbase" then
                 self._unit:movement():set_team(self._unit:movement():team())
             end)
 end
+
+BB._hook_installers = installers

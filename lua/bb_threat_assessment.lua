@@ -5,6 +5,7 @@ local THREAT_WEIGHTS = BB.THREAT_WEIGHTS
 local ENEMY_TWEAK_MAP = BB.ENEMY_TWEAK_MAP
 local CoopCacheManager = BB.CoopCacheManager
 local EnemyClassifier = BB.EnemyClassifier
+local UnitOps = BB.UnitOps
 
 local ThreatAssessment = {}
 
@@ -185,38 +186,22 @@ local function _get_reference_damage(distance)
     )
 end
 
-local function _is_actively_firing(unit)
-    if not alive(unit) then
-        return false
-    end
-
-    local brain = unit.brain and unit:brain()
-    local logic_data = brain and brain._logic_data
-    local internal_data = logic_data and logic_data.internal_data
-    local anim_data = unit.anim_data and unit:anim_data()
-    if internal_data and internal_data.firing == true
-            or anim_data and anim_data.fire == true
-    then
-        return true
-    end
-
-    local weapon_ext = unit.weapon and unit:weapon()
-    return weapon_ext and weapon_ext._shooting == true or false
-end
-
-local function _get_targeting_state(unit, data)
-    local brain = alive(unit) and unit.brain and unit:brain()
-    local logic_data = brain and brain._logic_data
-    local attention = logic_data and logic_data.attention_obj
-    if not attention then
+local function _get_targeting_state(attention, bot_key, is_turret)
+    local key = UnitOps.attention_key(attention)
+    if not key then
         return false, false
     end
 
-    if attention.u_key == data.key then
+    if key == bot_key then
         return true, true
     end
 
-    return false, attention.criminal_record ~= nil
+    local record = attention.criminal_record
+    if is_turret and not record then
+        local state = managers.groupai and managers.groupai:state()
+        record = state and state.criminal_record and state:criminal_record(key)
+    end
+    return false, not not record
 end
 
 function ThreatAssessment.get_weapon_archetype(unit)
@@ -445,7 +430,7 @@ function ThreatAssessment.is_durable_target(unit, target_data, flags)
     )
 end
 
-local function _calculate_tactical_multiplier(unit, data, flags, captain_suppressed)
+local function _calculate_tactical_multiplier(unit, bot_key, flags, captain_suppressed)
     local multiplier = 1
     local health_ratio = _get_health_ratio(unit)
     local durable = ThreatAssessment.is_durable_from_metrics(
@@ -462,11 +447,13 @@ local function _calculate_tactical_multiplier(unit, data, flags, captain_suppres
                 or CONSTANTS.LOW_HEALTH_THREAT_MUL)
     end
 
-    if _is_actively_firing(unit) then
+    local brain = unit.brain and unit:brain()
+    if CombatHelper.is_enemy_firing(unit, brain) then
         multiplier = multiplier * CONSTANTS.ACTIVE_FIRE_THREAT_MUL
     end
 
-    local targets_me, targets_team = _get_targeting_state(unit, data)
+    local attention = CombatHelper.enemy_attention(unit, brain, flags.turret)
+    local targets_me, targets_team = _get_targeting_state(attention, bot_key, flags.turret)
     if targets_me then
         multiplier = multiplier * CONSTANTS.TARGETING_ME_THREAT_MUL
     elseif targets_team then
@@ -520,16 +507,18 @@ function ThreatAssessment.calculate_threat_value(bot_unit, target_data, data, ta
         return 0
     end
 
-    local bot_key = tostring(bot_unit:key())
-    local target_key = tostring(target_data.unit:key())
-    local cache_key = bot_key .. "_" .. target_key
-
-    local cached = CoopCacheManager.threat_value:get(cache_key)
-    if cached then
-        return cached
+    local target_unit = target_data.unit
+    local bot_key = bot_unit:key()
+    local flags = context and context.flags or EnemyClassifier.classify(target_unit, target_data)
+    local cache_key
+    if not flags.turret then
+        cache_key = tostring(bot_key) .. "_" .. tostring(target_unit:key())
+        local cached = CoopCacheManager.threat_value:get(cache_key)
+        if cached then
+            return cached
+        end
     end
 
-    local target_unit = target_data.unit
     local bot_mov = bot_unit:movement()
     if not bot_mov then
         return 0
@@ -540,15 +529,13 @@ function ThreatAssessment.calculate_threat_value(bot_unit, target_data, data, ta
             or (bot_head and target_data.m_head_pos and mvector3.distance(bot_head, target_data.m_head_pos))
             or 1000
 
-    local flags = context and context.flags or EnemyClassifier.classify(target_unit, target_data)
     local role_multiplier, _, captain_suppressed =
             ThreatAssessment.get_role_multiplier(target_unit, target_data, flags)
     local shield_blocked = false
     if flags.shield and not flags.turret and not captain_suppressed then
         local blocked = context and context.shield_blocked
         if not context then
-            blocked = not CombatHelper.has_ap_ammo(bot_unit)
-                    and CombatHelper.shield_blocks_default(bot_unit, target_pos or target_data.m_head_pos)
+            blocked = CombatHelper.is_shield_blocked(bot_unit, target_pos or target_data.m_head_pos)
         end
         shield_blocked = blocked and dist > CONSTANTS.MELEE_DISTANCE or false
     end
@@ -563,7 +550,7 @@ function ThreatAssessment.calculate_threat_value(bot_unit, target_data, data, ta
     local tactical_multiplier = captain_suppressed and 1
             or _calculate_tactical_multiplier(
                     target_unit,
-                    data,
+                    bot_key,
                     flags,
                     captain_suppressed
             )
@@ -577,7 +564,9 @@ function ThreatAssessment.calculate_threat_value(bot_unit, target_data, data, ta
         captain_suppressed = captain_suppressed,
     })
 
-    CoopCacheManager.threat_value:set(cache_key, threat, CONSTANTS.COOP_SCORE_CACHE_TTL)
+    if cache_key then
+        CoopCacheManager.threat_value:set(cache_key, threat, CONSTANTS.COOP_SCORE_CACHE_TTL)
+    end
 
     return threat
 end
@@ -659,8 +648,7 @@ function ThreatAssessment.calculate_suitability(bot_unit, target_data, target_po
     if flags.shield then
         local blocked = context and context.shield_blocked
         if not context then
-            blocked = not CombatHelper.has_ap_ammo(bot_unit)
-                    and CombatHelper.shield_blocks_default(bot_unit, target_pos)
+            blocked = CombatHelper.is_shield_blocked(bot_unit, target_pos)
         end
         if target_pos and not blocked then
             score = score + 30

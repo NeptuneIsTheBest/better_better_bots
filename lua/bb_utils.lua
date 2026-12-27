@@ -3,12 +3,13 @@ local BB = _G.BB
 local ENEMY_TWEAK_MAP = BB.ENEMY_TWEAK_MAP
 
 local Utils = {}
+local installed_methods = setmetatable({}, { __mode = "k" })
 
 function Utils.log(msg, level)
     log(string.format("[Better Bots][%s] %s", level or "INFO", tostring(msg)))
 end
 
-function Utils.install_method_patch(target, method_name, handler)
+local function install_method(target, method_name, handler, wrap_original)
     if type(target) ~= "table"
             or type(method_name) ~= "string"
             or type(handler) ~= "function"
@@ -16,16 +17,37 @@ function Utils.install_method_patch(target, method_name, handler)
         error(string.format("Invalid method patch registration for %s", tostring(method_name)), 2)
     end
 
-    local current = Hooks:GetFunction(target, method_name)
-    if type(current) ~= "function" then
-        error(string.format("Method patch could not find %s", method_name), 2)
+    local methods = installed_methods[target]
+    if methods and methods[method_name] then
+        return true
     end
 
-    Hooks:OverrideFunction(target, method_name, function(...)
-        return handler(current, ...)
-    end)
+    local replacement = handler
+    if wrap_original then
+        local original = Hooks:GetFunction(target, method_name)
+        if type(original) ~= "function" then
+            error(string.format("Method patch could not find %s", method_name), 2)
+        end
+        replacement = function(...)
+            return handler(original, ...)
+        end
+    end
 
+    Hooks:OverrideFunction(target, method_name, replacement)
+    if not methods then
+        methods = {}
+        installed_methods[target] = methods
+    end
+    methods[method_name] = true
     return true
+end
+
+function Utils.install_method_patch(target, method_name, handler)
+    return install_method(target, method_name, handler, true)
+end
+
+function Utils.install_method_override(target, method_name, handler)
+    return install_method(target, method_name, handler, false)
 end
 
 function Utils.clamp(x, a, b)
@@ -45,6 +67,21 @@ function Utils.as_number_from_item(item, fallback)
 end
 
 local UnitOps = {}
+
+function UnitOps.attention_key(attention)
+    if not attention then
+        return nil
+    end
+
+    return attention.u_key or alive(attention.unit) and attention.unit:key() or nil
+end
+
+function UnitOps.clear_aim_cache(my_data)
+    my_data._bb_aim_attention_kind = nil
+    my_data._bb_aim_attention_key = nil
+    my_data._bb_aim_attention_pos = nil
+    my_data._bb_aim_stop_requested = nil
+end
 
 function UnitOps.head_pos(unit)
     local m = alive(unit) and unit:movement()

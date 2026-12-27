@@ -72,12 +72,49 @@ function IntimidationSystem.get_char_tweak(unit)
     end
 
     local base = unit:base()
-    if base and base.char_tweak and base:char_tweak() then
-        return base:char_tweak()
+    local char_tweak = base and base.char_tweak and base:char_tweak()
+    if char_tweak then
+        return char_tweak
     end
 
     local tbl = base and base._tweak_table
     return tbl and tweak_data.character[tbl]
+end
+
+local function get_surrender_window(unit)
+    local brain = unit:brain()
+    local logic_data = brain and brain._logic_data
+    return logic_data and logic_data.surrender_window
+end
+
+function IntimidationSystem.is_attack_protected(unit, t)
+    if not alive(unit) then
+        return false
+    end
+
+    if UnitOps.is_surrendering(unit) then
+        return true
+    end
+
+    local key = tostring(unit:key())
+    local listed_t = BB.cops_to_intimidate[key]
+    if not listed_t or BB:is_blacklisted_cop(key) then
+        return false
+    end
+
+    t = t or game_time()
+    if t - listed_t >= BB.grace_period then
+        return false
+    end
+
+    local window = get_surrender_window(unit)
+    local expires = window and window.window_expire_t
+    if not expires or t > expires then
+        return false
+    end
+
+    local char_tweak = IntimidationSystem.get_char_tweak(unit)
+    return char_tweak and char_tweak.surrender and not BB.EnemyClassifier.is_special(unit) or false
 end
 
 function IntimidationSystem.is_valid_target(target_unit, data, distance, allow_new_attempts)
@@ -127,9 +164,7 @@ function IntimidationSystem.is_valid_target(target_unit, data, distance, allow_n
     end
 
     local t = data.t or game_time()
-    local brain = target_unit:brain()
-    local ldata = brain and brain._logic_data
-    local sw = ldata and ldata.surrender_window
+    local sw = get_surrender_window(target_unit)
 
     if sw and t > sw.window_expire_t then
         return false
@@ -186,7 +221,11 @@ function IntimidationSystem.is_valid_target(target_unit, data, distance, allow_n
             local vunit = v.unit
             local vdamage = alive(vunit) and vunit:character_damage()
             local vdis = v.verified_dis or v.dis
-            if vdis and vdis < dis_th and vdamage and not vdamage:dead() then
+            if vdis and vdis < dis_th
+                    and vdamage
+                    and are_units_foes(data.unit, vunit)
+                    and not vdamage:dead()
+            then
                 num = num + 1
                 if num > max then
                     return false

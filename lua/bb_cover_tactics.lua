@@ -1,6 +1,7 @@
 local BB = _G.BB
 
 local CONSTANTS = BB.CONSTANTS
+local CombatHelper = BB.CombatHelper
 local UnitOps = BB.UnitOps
 local Utils = BB.Utils
 
@@ -12,7 +13,6 @@ BB.CoverTactics = CoverTactics
 local tmp_target_pos = Vector3()
 local tmp_fire_from = Vector3()
 local tmp_candidate_from = Vector3()
-local fire_lane_slotmask
 
 local function _is_live_player(unit)
     if not alive(unit) then
@@ -54,6 +54,12 @@ local function _is_combat_attention(attention)
             and type(attention.reaction) == "number"
             and attention.reaction >= AIAttentionObject.REACT_COMBAT
             and alive(attention.unit)
+end
+
+local function _can_acquire_initial_cover(data, my_data)
+    return (my_data.best_cover or my_data.moving_to_cover)
+            and _is_combat_attention(data.attention_obj)
+            or false
 end
 
 local function _is_current_assault(data, my_data)
@@ -165,18 +171,8 @@ local function _get_target_position(attention, t, out)
     return out, false
 end
 
-local function _get_fire_lane_slotmask()
-    if not fire_lane_slotmask and managers.slot then
-        fire_lane_slotmask = managers.slot:get_mask(
-                "bullet_impact_targets_no_criminals"
-        )
-    end
-
-    return fire_lane_slotmask
-end
-
 local function _fire_lane_is_clear(data, state, attention, from_pos, target_pos)
-    local slotmask = _get_fire_lane_slotmask()
+    local slotmask = CombatHelper.fire_lane_slotmask(data.unit)
     if not (slotmask and from_pos and target_pos) then
         return false
     end
@@ -421,6 +417,9 @@ local function _finish_transfer(data, state, t, success)
     local my_data = data.internal_data
 
     _clear_transfer(state)
+    if success then
+        state.initial_cover_pending = false
+    end
     state.return_cover = nil
     state.blocked_since_t = nil
     state.peek_attempted = nil
@@ -815,8 +814,8 @@ function CoverTactics:should_force_cover(data, my_data)
 
     return state.initial_cover_pending == true
             and my_data.in_cover == nil
+            and _can_acquire_initial_cover(data, my_data)
             and _is_ordinary_player_follow(data.objective)
-            and _is_combat_attention(data.attention_obj)
 end
 
 function CoverTactics:before_action_complete(data, action)
@@ -913,6 +912,10 @@ function CoverTactics:update(data)
         return false
     end
 
+    if state.phase == "repositioning" or state.phase == "returning" then
+        return _update_transfer(data, state, t)
+    end
+
     if state.initial_cover_pending then
         if my_data.in_cover then
             state.initial_cover_pending = false
@@ -925,7 +928,7 @@ function CoverTactics:update(data)
             state.initial_cover_pending = false
             state.phase = "clear"
             state.lane = "-"
-        elseif _is_combat_attention(data.attention_obj) then
+        elseif _can_acquire_initial_cover(data, my_data) then
             state.phase = "acquiring"
             state.lane = "cover"
             state.blocked_since_t = nil
@@ -935,10 +938,6 @@ function CoverTactics:update(data)
             state.phase = "clear"
             state.lane = "-"
         end
-    end
-
-    if state.phase == "repositioning" or state.phase == "returning" then
-        return _update_transfer(data, state, t)
     end
 
     if state.phase == "peeking" then

@@ -871,8 +871,6 @@ local function get_engage_range(bot)
     return valid_range(range) and range or CONSTANTS.PROACTIVE_DEFAULT_ENGAGE_RANGE
 end
 
-local fire_slotmask, ap_fire_slotmask
-
 local function can_engage(bot, target, range)
     local attention_objects = bot.data.detected_attention_objects
     local attention = attention_objects and attention_objects[target.unit:key()]
@@ -887,13 +885,9 @@ local function can_engage(bot, target, range)
         return false
     end
 
-    fire_slotmask = fire_slotmask
-            or managers.slot:get_mask("bullet_impact_targets_no_criminals")
-    local mask = fire_slotmask
-    if CombatHelper.has_ap_ammo(bot.unit) then
-        ap_fire_slotmask = ap_fire_slotmask
-                or fire_slotmask - managers.slot:get_mask("enemy_shield_check")
-        mask = ap_fire_slotmask
+    local mask = CombatHelper.fire_lane_slotmask(bot.unit)
+    if not mask then
+        return false
     end
 
     local ray = World:raycast(

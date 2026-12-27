@@ -323,21 +323,44 @@ local function _drop_bot_state(bot_key)
 end
 
 local function _valid_observation(snapshot, observation, t)
-    local unit = observation and observation.unit
+    local data = snapshot.logic_data
+    local detected = data and data.detected_attention_objects
     local attention = observation and observation.attention
-    local damage = alive(unit) and unit:character_damage()
-    return alive(unit) and snapshot.logic_data and alive(snapshot.logic_data.unit)
-            and not (damage and damage.dead and damage:dead())
-            and not UnitOps.is_surrendering(unit)
-            and are_units_foes(snapshot.logic_data.unit, unit)
-            and attention and attention.unit == unit and attention.identified and attention.verified
-            and type(attention.reaction) == "number"
-            and attention.reaction >= AIAttentionObject.REACT_SHOOT
-            and CombatHelper.can_fire_at(snapshot.logic_data, attention)
+    local raw_key = UnitOps.attention_key(attention)
+
+    -- Removed detections can stay verified even after the same key is reused.
+    if not (detected and raw_key and rawequal(detected[raw_key], attention)) then
+        return false
+    end
+
+    local unit = observation.unit
+    if not alive(unit) or not alive(data.unit) then
+        return false
+    end
+
+    -- Candidates are submitted before _set_attention_obj writes the selected reaction.
+    -- Once the game changes it, the live reaction takes precedence until resubmission.
+    if observation.resolved_reaction and attention.reaction ~= observation.raw_reaction then
+        observation.resolved_reaction = nil
+    end
+
+    local damage = unit:character_damage()
+    return not (damage and damage.dead and damage:dead())
+            and not BB.IntimidationSystem.is_attack_protected(unit, t)
+            and are_units_foes(data.unit, unit)
+            and attention.unit == unit and attention.identified
             and t <= (observation.valid_until or 0)
+            and CombatHelper.can_fire_at(data, attention, observation.resolved_reaction, t)
 end
 
-local function _cleanup_stale_observations(now)
+local function _remove_observed_target(snapshot, target_key)
+    snapshot.targets[target_key] = nil
+    if snapshot.fixed_target == target_key then
+        snapshot.fixed_target = nil
+    end
+end
+
+local function _cleanup_stale_observations(now, recheck_shields)
     now = now or game_time()
     local records_by_key = {}
     for raw_key, record in pairs(_get_ai_criminals()) do
@@ -366,11 +389,19 @@ local function _cleanup_stale_observations(now)
                 CoopSystem.data.assignment_dirty = true
                 invalidated = true
             end
+            local check_shields = recheck_shields and (snapshot.last_update or 0) < now
             for target_key, observation in pairs(snapshot.targets) do
                 local stale_target = not _valid_observation(snapshot, observation, now)
+                if check_shields and not stale_target then
+                    local attention = observation.attention
+                    stale_target = CombatHelper.is_shield_blocked(
+                            snapshot.logic_data.unit,
+                            attention.m_head_pos or attention.verified_pos
+                    )
+                end
 
                 if stale_target then
-                    snapshot.targets[target_key] = nil
+                    _remove_observed_target(snapshot, target_key)
                     CoopSystem.data.assignment_dirty = true
                     if assignment.by_bot[bot_key] == target_key
                             or assignment.effective_by_bot[bot_key] == target_key
@@ -408,6 +439,21 @@ function CoopSystem.request_detection_refresh(unit)
     end
 end
 
+local function _has_effective_fire(data, target_unit)
+    local movement = data.unit:movement()
+    if not movement or movement._allow_fire ~= true then
+        return false
+    end
+
+    local aim = movement:attention()
+    if not aim or aim.unit ~= target_unit then
+        return false
+    end
+
+    local upper = movement:get_action(3)
+    return upper and upper:type() == "shoot" or false
+end
+
 local function _refresh_effective_assignments(t)
     local assignment = _get_assignment_snapshot()
     _clear_table(assignment.effective_by_bot)
@@ -415,13 +461,15 @@ local function _refresh_effective_assignments(t)
     for bot_key, observation in pairs(CoopSystem.data.bot_observations) do
         local data = observation.logic_data
         local attention = data and data.attention_obj
-        local raw_key = attention and (attention.u_key or alive(attention.unit) and attention.unit:key())
+        local raw_key = UnitOps.attention_key(attention)
         local target_key = raw_key and tostring(raw_key)
         local target = target_key and observation.targets[target_key]
         if data and CoopSystem.can_fire_now(data.unit)
                 and t - observation.last_update <= CONSTANTS.COOP_OBSERVATION_TTL
+                and target and rawequal(attention, target.attention)
                 and _valid_observation(observation, target, t)
                 and (not observation.restricted or observation.fixed_target == target_key)
+                and _has_effective_fire(data, target.unit)
         then
             assignment.effective_by_bot[bot_key] = target_key
             assignment.effective_target_load[target_key] =
@@ -580,6 +628,8 @@ function CoopSystem.submit_candidates(data, candidates, role)
             observation_snapshot.targets[target_key] = {
                 unit = candidate.data.unit,
                 attention = candidate.data,
+                resolved_reaction = candidate.reaction,
+                raw_reaction = candidate.data.reaction,
                 score = math.max(candidate.coop_score or 0, 0),
                 urgency = candidate.urgency or 1,
                 durable = candidate.durable == true,
@@ -627,13 +677,13 @@ function CoopSystem.submit_candidates(data, candidates, role)
     _update_assignments(force_replan)
 end
 
-_update_assignments = function(force)
-    local t = game_time()
+_update_assignments = function(force, scheduled_t)
+    local t = scheduled_t or game_time()
     if not _is_enabled() then
         return
     end
 
-    force = _cleanup_stale_observations(t) or force
+    force = _cleanup_stale_observations(t, scheduled_t ~= nil) or force
     _refresh_effective_assignments(t)
 
     if not force then
@@ -773,7 +823,7 @@ function CoopSystem.update(t)
     if t - CoopSystem.data.last_assignment_update >= CONSTANTS.ASSIGNMENT_SCORE_REFRESH_INTERVAL then
         CoopSystem.data.assignment_dirty = true
     end
-    _update_assignments(false)
+    _update_assignments(false, t)
 end
 
 function CoopSystem.get_assigned_target(my_key)
@@ -822,7 +872,7 @@ function CoopSystem.remove_target(target_u_key)
                 and bot_snapshot.targets
                 and bot_snapshot.targets[target_key]
         then
-            bot_snapshot.targets[target_key] = nil
+            _remove_observed_target(bot_snapshot, target_key)
             CoopCacheManager.threat_value:clear(bot_key .. "_" .. target_key)
             CoopCacheManager.suitability:clear(bot_key .. "_" .. target_key)
             local logic = bot_snapshot.logic_data
@@ -915,9 +965,8 @@ function CoopSystem.reserve_reload(data)
     if not _is_enabled() then
         return true
     end
+    _update_assignments(false)
     local t = game_time()
-    _cleanup_stale_observations(t)
-    _refresh_effective_assignments(t)
     data._bb_coop_reload_wait = nil
     local mine = CoopSystem.data.bot_observations[tostring(data.key or data.unit:key())]
     local threat_key, threat
@@ -1066,8 +1115,7 @@ function CoopSystem.compute_dynamic_priority(my_unit, att_obj, data, target_pos,
     if flags.shield then
         local blocked = context and context.shield_blocked
         if not context then
-            blocked = not CombatHelper.has_ap_ammo(my_unit)
-                    and pos and CombatHelper.shield_blocks_default(my_unit, pos)
+            blocked = CombatHelper.is_shield_blocked(my_unit, pos)
         end
         if blocked and dis > CONSTANTS.MELEE_DISTANCE then
             role_priority = role_priority * THREAT_WEIGHTS.COOP_SHIELD_BLOCKED_MUL
@@ -1088,10 +1136,10 @@ function CoopSystem.compute_dynamic_priority(my_unit, att_obj, data, target_pos,
     local internal = enemy_data and enemy_data.internal_data
     local attack = internal and (internal.tasing or internal.spooc_attack)
     local attention = type(attack) == "table" and attack.target_u_data
-            or enemy_data and enemy_data.attention_obj
-    local victim = attention and attention.unit
-    if alive(victim) then
-        local status = _get_teammate_status(victim:key(), _get_char_criminals()[victim:key()])
+            or CombatHelper.enemy_attention(enemy, enemy_brain, flags.turret)
+    local victim_key = UnitOps.attention_key(attention)
+    if victim_key then
+        local status = _get_teammate_status(victim_key, _get_char_criminals()[victim_key])
         if status and status.position and pos then
             closest_ally = status
             ally_dist = mvector3.distance(pos, status.position)

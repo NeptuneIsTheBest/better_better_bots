@@ -244,6 +244,9 @@ end
 function StatusIcons:_get_character_surfaces(character_name)
     local criminals = managers.criminals
     local hud = managers.hud
+    if not criminals or not hud then
+        return nil
+    end
 
     local character_data = criminals:character_data_by_name(character_name)
     local unit = criminals:character_unit_by_name(character_name)
@@ -346,6 +349,9 @@ end
 
 function StatusIcons:_remove_native_for_panel_id(ai_id)
     local hud = managers.hud
+    if not hud then
+        return
+    end
 
     local teammate = hud._teammate_panels and hud._teammate_panels[ai_id]
     if teammate and alive(teammate._panel) then
@@ -360,33 +366,50 @@ function StatusIcons:_remove_native_for_panel_id(ai_id)
     end
 end
 
-function StatusIcons:on_native_ai_stopped(ai_id, stopped)
-    self:_remove_native_for_panel_id(ai_id)
+function StatusIcons:_set_local_panel_hold(ai_id, character_name, stopped)
+    for name, panel_id in pairs(self._local_holds) do
+        if panel_id == ai_id and name ~= character_name then
+            self._local_holds[name] = nil
+            self:_reconcile_character(name)
+        end
+    end
 
-    local character_name = managers.criminals:character_name_by_panel_id(ai_id)
-    if not character_name then
+    if character_name then
+        self._pending_panel_holds[ai_id] = nil
+        self._local_holds[character_name] = stopped and ai_id or nil
+    else
         self._pending_panel_holds[ai_id] = stopped and true or nil
-        self._dirty = true
-        self._next_state_t = 0
+    end
+end
+
+function StatusIcons:on_native_ai_stopped(ai_id, stopped)
+    if not ai_id then
         return
     end
 
-    self._pending_panel_holds[ai_id] = nil
-    self._local_holds[character_name] = stopped and true or nil
+    self:_remove_native_for_panel_id(ai_id)
     self._dirty = true
     self._next_state_t = 0
-    self:_reconcile_character(character_name)
+
+    local criminals = managers.criminals
+    local character_name = criminals and criminals:character_name_by_panel_id(ai_id)
+    self:_set_local_panel_hold(ai_id, character_name, stopped)
+    if character_name then
+        self:_reconcile_character(character_name)
+    end
 end
 
 function StatusIcons:_resolve_pending_holds()
     local criminals = managers.criminals
+    if not criminals then
+        return false
+    end
 
     local resolved = false
     for ai_id in pairs(self._pending_panel_holds) do
         local character_name = criminals:character_name_by_panel_id(ai_id)
         if character_name then
-            self._pending_panel_holds[ai_id] = nil
-            self._local_holds[character_name] = true
+            self:_set_local_panel_hold(ai_id, character_name, true)
             resolved = true
         end
     end

@@ -21,6 +21,53 @@ local function get_conc_area_key(pos)
     return string.format("conc_%d_%d_%d", gx, gy, gz)
 end
 
+local function get_player_offsets(from_pos)
+    local offsets = {}
+    for _, player in pairs(managers.groupai:state():all_player_criminals()) do
+        local pos = UnitOps.head_pos(player.unit)
+        if pos then
+            offsets[#offsets + 1] = pos - from_pos
+        end
+    end
+    return offsets
+end
+
+local function get_throw_candidate(from_pos, center, player_offsets)
+    if not center then
+        return
+    end
+
+    local offset = center - from_pos
+    local distance_sq = mvector3.length_sq(offset)
+    if distance_sq <= 0 then
+        return
+    end
+
+    local area_key = get_conc_area_key(center)
+    if CoopCacheManager.conc_area_cooldown:has(area_key) then
+        return
+    end
+
+    for _, player_offset in ipairs(player_offsets) do
+        if mvector3.distance_sq(player_offset, offset) < CONSTANTS.CONC_PLAYER_SAFE_RADIUS ^ 2 then
+            return
+        end
+
+        local dot = mvector3.dot(player_offset, offset)
+        if dot > 0 then
+            local along_sq = dot * dot / distance_sq
+            local perpendicular_sq = mvector3.length_sq(player_offset) - along_sq
+            if along_sq <= CONSTANTS.CONC_DISTANCE ^ 2
+                    and perpendicular_sq <= CONSTANTS.CONC_PLAYER_PATH_RADIUS ^ 2
+            then
+                return
+            end
+        end
+    end
+
+    return offset, area_key
+end
+
 function ConcussionSystem.throw(data, criminal)
     if not (Network:is_server() and alive(criminal) and BB:get("conc", false)) then
         return false
@@ -50,6 +97,9 @@ function ConcussionSystem.throw(data, criminal)
     end
 
     local from_pos = crim_mov:m_head_pos()
+    if not from_pos then
+        return false
+    end
     local look_vec = crim_mov:m_rot():y()
 
     local close_enemies = 0
@@ -60,6 +110,7 @@ function ConcussionSystem.throw(data, criminal)
     for _, u_char in pairs(data.detected_attention_objects or {}) do
         if u_char.identified
                 and u_char.verified
+                and u_char.m_head_pos
                 and u_char.verified_dis
                 and u_char.verified_dis <= CONSTANTS.CONC_DISTANCE
         then
@@ -73,7 +124,7 @@ function ConcussionSystem.throw(data, criminal)
                         and not is_turret
                 then
                     local vec = u_char.m_head_pos - from_pos
-                    if vec and mvector3.angle(vec, look_vec) <= CONSTANTS.CONC_ANGLE then
+                    if mvector3.angle(vec, look_vec) <= CONSTANTS.CONC_ANGLE then
                         close_enemies = close_enemies + 1
 
                         if EnemyClassifier.is_shield(unit, u_char) then
@@ -104,154 +155,46 @@ function ConcussionSystem.throw(data, criminal)
         return false
     end
 
-    local eps = CONSTANTS.CLUSTER_DISTANCE
-    local minPts = CONSTANTS.DBSCAN_MIN_POINTS
-
-    local clusters = Clustering.dbscan(enemy_cluster, eps, minPts)
-
-    local best_cluster_id = nil
-    local best_cluster_value = 0
-    local best_cluster_size = 0
-
-    for cluster_id, indices in pairs(clusters) do
-        if #indices >= minPts then
-            local value = Clustering.evaluate_value(enemy_cluster, indices)
-            if value > best_cluster_value or
-               (value == best_cluster_value and #indices > best_cluster_size) then
-                best_cluster_value = value
-                best_cluster_size = #indices
-                best_cluster_id = cluster_id
-            end
-        end
-    end
-
-    if not best_cluster_id or best_cluster_size < 2 then
+    local min_points = math.max(2, CONSTANTS.DBSCAN_MIN_POINTS)
+    local clusters = Clustering.dbscan(enemy_cluster, CONSTANTS.CLUSTER_DISTANCE, min_points)
+    if #clusters == 0 then
         return false
     end
 
-    local best_cluster_pos = Clustering.calculate_centroid(enemy_cluster, clusters[best_cluster_id])
+    local player_offsets = get_player_offsets(from_pos)
+    local best_direction, best_area_key
+    local best_value, best_size = 0, 0
 
-    if best_cluster_pos then
-        local area_key = get_conc_area_key(best_cluster_pos)
-        if CoopCacheManager.conc_area_cooldown:has(area_key) then
-            return false
-        end
-    end
-
-    local target_unit = nil
-    local min_dist_to_centroid = math.huge
-
-    for _, idx in ipairs(clusters[best_cluster_id]) do
-        local u_char = enemy_cluster[idx]
-        if alive(u_char.unit) and u_char.m_head_pos then
-            local dist = mvector3.distance(best_cluster_pos, u_char.m_head_pos)
-            if dist < min_dist_to_centroid then
-                min_dist_to_centroid = dist
-                target_unit = u_char.unit
-            end
-        end
-    end
-
-    if not (alive(target_unit) and best_cluster_pos) then
-        return false
-    end
-
-    local player_safe_radius = CONSTANTS.CONC_PLAYER_SAFE_RADIUS or 1000
-    local player_safe_radius_sq = player_safe_radius * player_safe_radius
-    local adjusted_pos = Vector3()
-    mvector3.set(adjusted_pos, best_cluster_pos)
-
-    local player_criminals = managers.groupai:state():all_player_criminals()
-
-    local max_adjustments = 3
-    for _ = 1, max_adjustments do
-        local needs_adjustment = false
-        local push_dir = Vector3()
-        local closest_player_dist_sq = math.huge
-
-        for _, u_data in pairs(player_criminals) do
-            if alive(u_data.unit) and u_data.unit:movement() then
-                local player_pos = u_data.unit:movement():m_head_pos()
-                if player_pos then
-                    local dist_sq = mvector3.distance_sq(adjusted_pos, player_pos)
-                    if dist_sq < player_safe_radius_sq then
-                        needs_adjustment = true
-                        if dist_sq < closest_player_dist_sq then
-                            closest_player_dist_sq = dist_sq
-                            mvector3.set(push_dir, adjusted_pos)
-                            mvector3.subtract(push_dir, player_pos)
-                        end
-                    end
-                end
-            end
-        end
-
-        if not needs_adjustment then
-            break
-        end
-
-        local push_length = mvector3.length(push_dir)
-        if push_length < 1 then
-            mvector3.set(push_dir, from_pos)
-            mvector3.subtract(push_dir, adjusted_pos)
-            mvector3.negate(push_dir)
-            push_length = mvector3.length(push_dir)
-            if push_length < 1 then
-                return false
-            end
-        end
-
-        mvector3.normalize(push_dir)
-        local current_dist = math.sqrt(closest_player_dist_sq)
-        local offset_needed = player_safe_radius - current_dist + 100
-        mvector3.multiply(push_dir, offset_needed)
-        mvector3.add(adjusted_pos, push_dir)
-    end
-
-    local final_check_failed = false
-    for _, u_data in pairs(player_criminals) do
-        if alive(u_data.unit) and u_data.unit:movement() then
-            local player_pos = u_data.unit:movement():m_head_pos()
-            if player_pos then
-                local dist_sq = mvector3.distance_sq(adjusted_pos, player_pos)
-                if dist_sq < player_safe_radius_sq then
-                    final_check_failed = true
-                    break
+    for _, indices in ipairs(clusters) do
+        if #indices >= min_points then
+            local center = Clustering.calculate_centroid(enemy_cluster, indices)
+            local direction, area_key = get_throw_candidate(from_pos, center, player_offsets)
+            if direction then
+                local value = Clustering.evaluate_value(enemy_cluster, indices)
+                if value > best_value or (value == best_value and #indices > best_size) then
+                    best_value, best_size = value, #indices
+                    best_direction, best_area_key = direction, area_key
                 end
             end
         end
     end
 
-    if final_check_failed then
+    if best_value <= 0 or not (managers.network and managers.network:session()) then
         return false
     end
 
-    best_cluster_pos = adjusted_pos
-    local area_key = get_conc_area_key(best_cluster_pos)
-    if CoopCacheManager.conc_area_cooldown:has(area_key) then
-        return false
-    end
-
-    local mvec_spread_direction = best_cluster_pos - from_pos
-    local network_session = managers.network and managers.network:session()
-
-    if not network_session then
-        return false
-    end
-
-    mvector3.normalize(mvec_spread_direction)
-
+    mvector3.normalize(best_direction)
     local cc_unit = ProjectileBase.throw_projectile_npc(
             CONCUSSION_PROJECTILE_ENTRY,
             from_pos,
-            mvec_spread_direction,
+            best_direction,
             criminal
     )
 
     if alive(cc_unit) then
         play_net_redirect(criminal, "throw_grenade")
         safe_say(criminal, "g43", true, true)
-        CoopCacheManager.conc_area_cooldown:set(area_key, true)
+        CoopCacheManager.conc_area_cooldown:set(best_area_key, true)
         return true
     end
 

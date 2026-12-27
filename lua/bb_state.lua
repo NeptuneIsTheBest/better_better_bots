@@ -2,6 +2,7 @@ local BB = _G.BB
 
 local CONSTANTS = BB.CONSTANTS
 local Utils = BB.Utils
+local UnitOps = BB.UnitOps
 
 local bb_log = Utils.log
 local game_time = Utils.game_time
@@ -47,6 +48,7 @@ function BB:reset_level_state()
     self.DebugOverlay:reset_level_state()
     self.StatusIcons:reset_level_state()
     self.CacheManager.reset_all_instances()
+    self.CoopCacheManager._next_cleanup_t = 0
 
     return true
 end
@@ -176,54 +178,79 @@ function BB:on_intimidation_result(u_key, success, aggressor_key)
     return true
 end
 
-function BB:add_cop_to_intimidation_list(unit_key)
+local function stop_attacking_cop(unit, target_key)
+    local brain = alive(unit) and unit:brain()
+    local data = brain and brain._logic_data
+    if not data then
+        return
+    end
+
+    local focus_key = UnitOps.attention_key(data.attention_obj)
+    if tostring(focus_key) == target_key then
+        CopLogicBase._set_attention_obj(data, nil, nil)
+    end
+
+    if tostring(data._last_target_u_key) == target_key then
+        data._last_target_u_key = nil
+        data._last_target_t = nil
+        data._target_lock_until = nil
+    end
+
+    local movement = unit:movement()
+    local aim = movement and movement:attention()
+    local aim_key = UnitOps.attention_key(aim)
+    local my_data = data.internal_data
+    if aim and aim.pos and my_data and aim.pos == my_data._bb_aim_attention_pos then
+        aim_key = my_data._bb_aim_attention_key
+    end
+
+    local cached_match = my_data and (tostring(my_data._bb_aim_attention_key) == target_key
+            or tostring(my_data.attention_unit) == target_key)
+    local stop_fire = tostring(aim_key or focus_key) == target_key or not aim and cached_match
+    if stop_fire and movement then
+        movement:set_allow_fire(false)
+        CopLogicBase._reset_attention(data)
+    end
+
+    if my_data and stop_fire then
+        my_data.firing = nil
+        my_data.firing_on_client = nil
+    end
+    if my_data and (stop_fire or cached_match) then
+        my_data.attention_unit = not stop_fire and aim and (aim.pos or aim_key) or nil
+        UnitOps.clear_aim_cache(my_data)
+    end
+end
+
+function BB:add_cop_to_intimidation_list(unit_key, cop, surrendered)
     if not unit_key or self:is_blacklisted_cop(unit_key) then
         return
     end
 
     local t = game_time()
     unit_key = tostring(unit_key)
-    local prev_t = self.cops_to_intimidate[unit_key]
     self.cops_to_intimidate[unit_key] = t
 
-    if not Network:is_server() then
+    if not Network:is_server()
+            or (cop and not surrendered and not self.IntimidationSystem.is_attack_protected(cop, t))
+    then
         return
     end
 
-    local is_new = not prev_t or (t - prev_t) > self.grace_period
-    if not is_new then
-        return
-    end
-
-    local function clear_attention_for_unit(unit)
-        if not alive(unit) then
-            return
-        end
-
-        local brain = unit:brain()
-        if not (brain and brain._logic_data) then
-            return
-        end
-
-        local att_obj = brain._logic_data.attention_obj
-        if att_obj and tostring(att_obj.u_key) == unit_key then
-            CopLogicBase._set_attention_obj(brain._logic_data, nil, nil)
-        end
-    end
-
+    self.CoopSystem.remove_target(unit_key)
     local gstate = managers.groupai and managers.groupai:state()
     if not gstate then
         return
     end
 
-    for _, sighting in pairs(gstate._ai_criminals) do
+    for _, sighting in pairs(gstate._ai_criminals or {}) do
         if sighting and sighting.unit then
-            clear_attention_for_unit(sighting.unit)
+            stop_attacking_cop(sighting.unit, unit_key)
         end
     end
 
-    for _, unit in pairs(gstate._converted_police) do
-        clear_attention_for_unit(unit)
+    for _, unit in pairs(gstate._converted_police or {}) do
+        stop_attacking_cop(unit, unit_key)
     end
 end
 
