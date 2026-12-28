@@ -5,7 +5,7 @@ local UnitOps = BB.UnitOps
 local CombatHelper = BB.CombatHelper or {}
 local owned_dyn_units = BB._owned_dyn_units or {}
 local enemy_shield_check_mask
-local fire_lane_mask, ap_fire_lane_mask
+local friendly_bullet_collision_mask
 local DEFAULT_TEAM_AI_FIRE_RANGE = 500
 local walk_direction, target_direction = Vector3(), Vector3()
 
@@ -40,34 +40,45 @@ function CombatHelper.shield_blocks_default(attacker, target_head_pos)
     return CombatHelper.shield_blocks(attacker, target_head_pos, _get_shield_mask())
 end
 
-function CombatHelper.has_ap_ammo(unit)
-    local inventory = alive(unit) and unit:inventory()
-    if inventory and inventory.has_ap_ammo and inventory:has_ap_ammo() then
-        return true
+local function _weapon_and_ap(unit, ap_only)
+    local inventory = alive(unit) and unit.inventory and unit:inventory()
+    local has_ap = inventory and inventory.has_ap_ammo and inventory:has_ap_ammo()
+    if ap_only and has_ap then
+        return nil, true
     end
 
     local weapon_unit = inventory and inventory.equipped_unit and inventory:equipped_unit()
-    local weapon_base = alive(weapon_unit) and weapon_unit:base()
+    local weapon_base = weapon_unit and alive(weapon_unit) and weapon_unit.base and weapon_unit:base()
+    local weapon_ap = weapon_base and weapon_base._is_team_ai and weapon_base._has_ap_rounds
+    return weapon_base, (has_ap or weapon_ap) and true or false
+end
 
-    return weapon_base
-            and weapon_base._is_team_ai
-            and weapon_base._has_ap_rounds
-            and true
-            or false
+function CombatHelper.has_ap_ammo(unit)
+    local _, has_ap = _weapon_and_ap(unit, true)
+    return has_ap
+end
+
+function CombatHelper.friendly_bullet_slotmask(mask)
+    local slots = managers.slot
+    friendly_bullet_collision_mask = friendly_bullet_collision_mask
+            or slots and slots:get_mask("criminals_no_deployables", "harmless_criminals", "hostages")
+    if not friendly_bullet_collision_mask then
+        return mask
+    end
+
+    mask = mask or slots and slots:get_mask("bullet_impact_targets")
+    return mask and mask - friendly_bullet_collision_mask
 end
 
 function CombatHelper.fire_lane_slotmask(unit)
-    fire_lane_mask = fire_lane_mask
-            or managers.slot and managers.slot:get_mask("bullet_impact_targets_no_criminals")
-    if not fire_lane_mask or not CombatHelper.has_ap_ammo(unit) then
-        return fire_lane_mask
-    end
-
-    if not ap_fire_lane_mask then
+    local weapon_base, has_ap = _weapon_and_ap(unit)
+    local setup = weapon_base and weapon_base._setup
+    local mask = weapon_base and weapon_base._bullet_slotmask or CombatHelper.friendly_bullet_slotmask()
+    if mask and has_ap then
         local shield_mask = _get_shield_mask()
-        ap_fire_lane_mask = shield_mask and fire_lane_mask - shield_mask
+        mask = shield_mask and mask - shield_mask or mask
     end
-    return ap_fire_lane_mask or fire_lane_mask
+    return mask, setup and setup.ignore_units or unit
 end
 
 function CombatHelper.is_shield_blocked(unit, position)
@@ -303,21 +314,26 @@ local function _can_fire_with_native_aim(data, internal, anim, attention, reacti
     return type(last_sup_t) == "number" and t - last_sup_t < 7 * (running and 0.3 or 1)
 end
 
+function CombatHelper.is_fire_lane_blocked(data, attention)
+    local cover = data.internal_data and data.internal_data._bb_cover_tactics
+    if not cover or cover.lane ~= "blocked" or cover.target_key == nil then
+        return false
+    end
+
+    local key = UnitOps.attention_key(attention)
+    return key ~= nil and tostring(cover.target_key) == tostring(key)
+end
+
 function CombatHelper.can_fire_at(data, attention, reaction, t)
     reaction = reaction or attention.reaction
     if not attention.verified or type(reaction) ~= "number"
             or reaction < AIAttentionObject.REACT_SHOOT
+            or CombatHelper.is_fire_lane_blocked(data, attention)
     then
         return false
     end
 
     local internal = data.internal_data or {}
-    local cover = internal._bb_cover_tactics
-    local key = attention.u_key or attention.unit:key()
-    if cover and tostring(cover.target_key) == tostring(key) and cover.lane == "blocked" then
-        return false
-    end
-
     local anim = data.unit:anim_data() or {}
     local moving = CombatHelper.is_team_ai_moving(data.unit, internal, anim)
     if data.char_tweak and data.char_tweak.no_move_and_shoot and (moving or anim.move or anim.act) then

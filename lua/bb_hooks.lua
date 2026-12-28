@@ -210,6 +210,37 @@ local function reset_team_ai_attention(data, my_data)
     my_data._bb_aim_attention_pos = nil
 end
 
+local function aim_at_cover_search(data, my_data, movement, t)
+    local cover = my_data._bb_cover_tactics
+    if not cover then
+        return false
+    end
+
+    local focus = data.attention_obj
+    if not focus or focus.verified or focus.nearly_visible or type(focus.verified_t) ~= "number"
+            or t - focus.verified_t <= CONSTANTS.COOP_RECENT_VERIFY_GRACE or not BB:get("coop", false) then
+        cover.search_attention = nil
+        return false
+    end
+
+    local pos = CoverTactics:search_tracking_position(data, focus, focus.reaction, t)
+    if (not pos and cover.search_attention ~= focus)
+            or not BB.CoopSystem.is_teammate_combat_ready(data.unit) then
+        cover.search_attention = nil
+        return false
+    end
+
+    if pos then
+        cover.search_attention = focus
+        set_team_ai_attention_on_pos(data, my_data, focus, pos)
+    else
+        reset_team_ai_attention(data, my_data)
+    end
+    my_data.firing = movement._allow_fire or my_data.firing
+    CopLogicAttack.aim_allow_fire(false, pos ~= nil, data, my_data)
+    return true
+end
+
 local function reconcile_team_ai_combat_runtime(movement, my_data)
     local runtime_attention = movement:attention()
 
@@ -902,23 +933,6 @@ installers["lib/tweak_data/playertweakdata"] = function()
 end
 
 local friendly_weapon_user_mask
-local friendly_bullet_collision_mask
-
-local function get_friendly_weapon_masks()
-    if not friendly_weapon_user_mask then
-        friendly_weapon_user_mask = managers.slot:get_mask(
-                "criminals_no_deployables",
-                "harmless_criminals"
-        )
-        friendly_bullet_collision_mask = managers.slot:get_mask(
-                "criminals_no_deployables",
-                "harmless_criminals",
-                "hostages"
-        )
-    end
-
-    return friendly_weapon_user_mask, friendly_bullet_collision_mask
-end
 
 local function remove_friendly_characters_from_bullet_mask(self)
     local user_unit = self._setup and self._setup.user_unit
@@ -926,9 +940,10 @@ local function remove_friendly_characters_from_bullet_mask(self)
         return
     end
 
-    local weapon_user_mask, collision_mask = get_friendly_weapon_masks()
-    if user_unit:in_slot(weapon_user_mask) then
-        self._bullet_slotmask = self._bullet_slotmask - collision_mask
+    friendly_weapon_user_mask = friendly_weapon_user_mask
+            or managers.slot and managers.slot:get_mask("criminals_no_deployables", "harmless_criminals")
+    if friendly_weapon_user_mask and user_unit:in_slot(friendly_weapon_user_mask) then
+        self._bullet_slotmask = CombatHelper.friendly_bullet_slotmask(self._bullet_slotmask)
     end
 end
 
@@ -1404,25 +1419,43 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
         if Network:is_server() then
             install_method_patch(
                     CopLogicAttack,
+                    "_update_cover",
+                    function(original, data, ...)
+                local cover = data.internal_data and data.internal_data._bb_cover_tactics
+                if cover and data.name == "assault" and (cover.return_cover or cover.force_cover
+                        or data.attention_obj and not data.attention_obj.verified)
+                then
+                    return
+                end
+                return original(data, ...)
+            end)
+
+            install_method_patch(
+                    CopLogicAttack,
                     "_chk_wants_to_take_cover",
                     function(original, data, my_data, ...)
-                if CoverTactics:should_force_cover(data, my_data) then
-                    return true
+                if my_data and my_data._bb_cover_tactics then
+                    return CoverTactics:wants_to_take_cover(data, my_data, original(data, my_data, ...))
                 end
 
                 return original(data, my_data, ...)
             end)
 
-            Hooks:PreHook(
+            install_method_patch(
                     CopLogicAttack,
                     "aim_allow_fire",
-                    "BB_CopLogicAttack_aimAllowFire_DebugOverlay",
-                    function(shoot, aim, data, my_data)
-                if DebugOverlay:is_enabled()
+                    function(original, shoot, aim, data, my_data, ...)
+                if shoot and CombatHelper.is_fire_lane_blocked(data, data.attention_obj)
                         and is_team_ai_move_shoot_unit(data.unit)
                 then
+                    shoot = false
+                end
+
+                if DebugOverlay:is_enabled() and is_team_ai_move_shoot_unit(data.unit) then
                     DebugOverlay:record_fire_decision(shoot, aim, data, my_data)
                 end
+
+                return original(shoot, aim, data, my_data, ...)
             end)
 
             Hooks:PostHook(
@@ -1471,6 +1504,9 @@ installers["lib/units/enemies/cop/logics/coplogicattack"] = function()
                 local movement = unit:movement()
 
                 local current, upper_type = reconcile_team_ai_combat_runtime(movement, my_data)
+                if aim_at_cover_search(data, my_data, movement, data.t or game_time()) then
+                    return
+                end
 
                 local focus_enemy = data.attention_obj
                 local anim_data = unit:anim_data()
@@ -1651,6 +1687,15 @@ installers["lib/units/player_team/logics/teamailogicassault"] = function()
                     end
             )
 
+            install_method_patch(
+                    TeamAILogicAssault,
+                    "_chk_exit_attack_logic",
+                    function(original, data, new_reaction, ...)
+                if not CoverTactics:defer_idle(data, new_reaction) then
+                    return original(data, new_reaction, ...)
+                end
+            end)
+
             install_method_override(TeamAILogicAssault, "find_enemy_to_mark", function()
                 return nil
             end)
@@ -1675,23 +1720,20 @@ installers["lib/units/player_team/logics/teamailogicassault"] = function()
                 return original(data, my_data, ...)
             end)
 
-            Hooks:PreHook(
+            install_method_patch(
                     TeamAILogicAssault,
                     "action_complete_clbk",
-                    "BB_TeamAILogicAssault_actionComplete_CoverTactics",
-                    function(data, action, ...)
-                        CoverTactics:before_action_complete(data, action)
-                    end
-            )
-
-            Hooks:PostHook(
-                    TeamAILogicAssault,
-                    "action_complete_clbk",
-                    "BB_TeamAILogicAssault_actionComplete_CoverTacticsAfter",
-                    function(data, action, ...)
-                        CoverTactics:after_action_complete(data, action)
-                    end
-            )
+                    function(original, data, action, ...)
+                local state = CoverTactics:before_action_complete(data, action)
+                if state == false then
+                    return
+                end
+                local result = original(data, action, ...)
+                if state then
+                    CoverTactics:after_action_complete(data, action, state)
+                end
+                return result
+            end)
 
             install_method_patch(
                     TeamAILogicAssault,
@@ -1702,6 +1744,14 @@ installers["lib/units/player_team/logics/teamailogicassault"] = function()
                 end
 
                 local my_data = data.internal_data
+                local cover = my_data._bb_cover_tactics
+                if cover and cover.deferred_idle and my_data.queued_tasks
+                        and my_data.queued_tasks[my_data.detection_task_key]
+                        and (not data.attention_obj or data.attention_obj.reaction <= AIAttentionObject.REACT_SCARED)
+                then
+                    CopLogicAttack._process_pathing_results(data, my_data)
+                    return
+                end
                 local result = original(data, ...)
 
                 if my_data ~= data.internal_data
@@ -1712,6 +1762,13 @@ installers["lib/units/player_team/logics/teamailogicassault"] = function()
 
                 local t = game_time()
                 local unit = data.unit
+
+                if cover and data.attention_obj and not data.attention_obj.verified then
+                    local movement = unit:movement()
+                    if my_data.firing or movement._allow_fire then
+                        aim_at_cover_search(data, my_data, movement, t)
+                    end
+                end
 
                 my_data._next_conc_eval_t = my_data._next_conc_eval_t or 0
                 if t >= my_data._next_conc_eval_t then

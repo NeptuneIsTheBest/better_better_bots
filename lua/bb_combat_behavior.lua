@@ -5,6 +5,7 @@ local EnemyClassifier = BB.EnemyClassifier
 local Utils = BB.Utils
 local UnitOps = BB.UnitOps
 local HoldPosition = BB.HoldPosition
+local CoverTactics = BB.CoverTactics
 local MarkingSystem = BB.MarkingSystem
 local RescueCoordinator = BB.RescueCoordinator
 local DebugOverlay = BB.DebugOverlay
@@ -214,6 +215,7 @@ local function _filter_potential_targets(
 
     local force_unlock = false
     local potential_targets_map = {}
+    local search_target_key
     local evaluation
 
     for u_key, attention_data in pairs(attention_objects) do
@@ -244,6 +246,13 @@ local function _filter_potential_targets(
             if reaction and reaction >= AIAttentionObject.REACT_SHOOT then
                 local coop_assignable, coop_trackable, valid_until, target_pos =
                         _get_coop_visibility(attention_data, t)
+                if coop_active and not coop_trackable and attention_data == data.attention_obj then
+                    target_pos = CoverTactics:search_tracking_position(data, attention_data, reaction, t)
+                    if target_pos then
+                        coop_trackable = true
+                        search_target_key = u_key_str
+                    end
+                end
                 target_pos = target_pos
                         or attention_data.m_head_pos
                         or attention_data.verified_pos
@@ -367,7 +376,7 @@ local function _filter_potential_targets(
         end
     end
 
-    return potential_targets_map, force_unlock
+    return potential_targets_map, force_unlock, search_target_key or old_target_u_key
 end
 
 local function _is_better_solo_target(target, target_key, best, best_key)
@@ -541,10 +550,9 @@ function CombatBehavior.find_priority_attention(
             and BB.CoopSystem.is_teammate_combat_ready(unit)
             or false
 
-    local old_target_u_key = data._last_target_u_key and tostring(data._last_target_u_key)
     local my_key_str = tostring(data.key or data.unit:key())
 
-    local potential_targets_map, force_unlock = _filter_potential_targets(
+    local potential_targets_map, force_unlock, old_target_u_key = _filter_potential_targets(
             unit,
             data,
             attention_objects,

@@ -777,15 +777,17 @@ local function get_engage_range(bot)
 end
 
 local function clear_fire_lane(bot, target, from, to)
-    bot.fire_mask = bot.fire_mask or CombatHelper.fire_lane_slotmask(bot.unit)
     if not bot.fire_mask then
-        return false
+        bot.fire_mask, bot.fire_ignore_units = CombatHelper.fire_lane_slotmask(bot.unit)
+        if not bot.fire_mask then
+            return false
+        end
     end
 
     local ray = World:raycast(
             "ray", from, to,
             "slot_mask", bot.fire_mask,
-            "ignore_unit", bot.unit
+            "ignore_unit", bot.fire_ignore_units
     )
     return not ray or ray.unit == target.unit
 end
@@ -893,7 +895,6 @@ local function build_attack_plan(attackers, targets, targets_by_key, t)
 end
 
 local active_cover_phases = {
-    acquiring = true,
     standing = true,
     peeking = true,
     exposed = true,
@@ -905,7 +906,7 @@ local function movement_can_change(bot)
     local my_data = bot.data.internal_data
     local cover = my_data and my_data._bb_cover_tactics
     return not bot.unit:movement():chk_action_forbidden("walk")
-            and not (cover and (cover.force_cover or active_cover_phases[cover.phase]))
+            and not (cover and (cover.danger or active_cover_phases[cover.phase]))
             and not (my_data and (my_data.acting
             or my_data.exiting
             or my_data.has_old_action
@@ -1244,7 +1245,7 @@ end
 local function cover_is_responding(bot, target, t)
     local internal = bot.data.internal_data
     local cover = internal and internal._bb_cover_tactics
-    return cover and tostring(cover.target_key) == target.key
+    return cover and cover.phase == "blocked" and tostring(cover.target_key) == target.key
             and (cover.lane == "blocked" or cover.lane == "lost")
             and cover.blocked_since_t
             and t - cover.blocked_since_t < CONSTANTS.COVER_TACTICS_BLOCKED_TIMEOUT

@@ -371,7 +371,6 @@ local function reload_descriptor(logic_data, movement, anim_data, weapon, can_fi
         return "active"
     end
 
-    -- Reading the live coop status would also update its cache and clear intents.
     local deadline = logic_data and logic_data._bb_reload_intent_t
     if type(deadline) ~= "number" or deadline <= t or logic_data._bb_reload_intent_seen
             or not alive(weapon) or logic_data._bb_reload_intent_weapon ~= weapon
@@ -442,11 +441,16 @@ local function cover_location_descriptor(internal_data)
 end
 
 local function cover_timer_descriptor(state, t)
+    local timeout = state.phase == "exposed" and CONSTANTS.COVER_TACTICS_EXPOSED_BLOCK_TIMEOUT
+            or CONSTANTS.COVER_TACTICS_BLOCKED_TIMEOUT
     local blocked_deadline = type(state.blocked_since_t) == "number"
-            and state.blocked_since_t + CONSTANTS.COVER_TACTICS_BLOCKED_TIMEOUT
+            and state.blocked_since_t + timeout
+    if state.phase == "returning" and not state.force_cover then
+        return countdown(state.next_reposition_t, t, "retry") or countdown(state.path_deadline_t, t, "wait")
+    end
     return countdown(state.path_deadline_t, t, "path")
-            or countdown(state.expose_until_t, t, "return")
             or countdown(blocked_deadline, t, "act")
+            or countdown(state.expose_until_t, t, "return")
             or countdown(state.next_reposition_t, t, "retry")
             or countdown(state.next_lane_check_t, t, "check")
 end
@@ -463,7 +467,10 @@ local function cover_line(internal_data, t)
             .. optional_field("LANE", state.lane)
             .. optional_field("BLOCK", format_age(state.blocked_since_t, t))
             .. " WANT:" .. format_boolean(internal_data.want_to_take_cover == true)
-            .. " FORCE:" .. format_boolean(state.force_cover == true or state.phase == "acquiring")
+            .. " FORCE:" .. format_boolean(state.force_cover == true)
+            .. optional_field("WHY", state.reason)
+            .. optional_field("BACK", state.return_reason)
+            .. " RETRY:" .. tostring(state.return_retries or 0)
             .. attitude
             .. optional_field("TIMER", cover_timer_descriptor(state, t))
 end
@@ -542,7 +549,6 @@ local function proactive_retry(cooldowns, t)
         return nil
     end
 
-    -- Keep the line bounded when several targets are cooling down.
     local next_key, next_t
     for key, deadline in pairs(cooldowns) do
         if type(deadline) == "number" and deadline > t
@@ -565,7 +571,6 @@ local function advance_progress(movement, assignment, t)
 
     local distance = mvector3.distance(position, destination)
     local stall
-    -- Progress is sampled by the planner, less frequently than the HUD.
     if distance > CONSTANTS.PROACTIVE_DESTINATION_TOLERANCE
             and type(assignment.progress_t) == "number"
             and t - assignment.progress_t >= CONSTANTS.PROACTIVE_UPDATE_INTERVAL
@@ -584,7 +589,6 @@ local function proactive_fields(unit, bot_key, movement, objective, t)
     local assignment = state.assignments[bot_key]
     local cooldowns = state.retry_until[bot_key]
     if not assignment then
-        -- A failed advance releases its objective before the retry expires.
         if not cooldowns or state.guard_key == bot_key
                 or objective and (objective.forced or objective.called or objective._bb_hold_stationary
                 or objective._bb_rescue_guard or objective._bb_proactive_recall_id
